@@ -23,7 +23,7 @@ The winning-user count is only a proxy for people cashing out: it counts distinc
 
 The trainer withholds point estimates unless a model's chronological test raw-MAE and log-MAE each improve by at least 1% over the training-median baseline, its raw R² is positive, and the newest source round is no more than seven days old. Change the freshness limit with `--max-data-age-days`. This is a minimum quality gate, not proof that future outcomes are predictable or that a model can improve betting results.
 
-Optional controls include `--sequence-length`, `--epochs`, `--patience`, `--batch-size`, `--xgb-rounds`, `--threads`, `--max-data-age-days`, `--games`, `--bets`, `--external`, `--prepared-dir`, and `--output-dir`. Use fewer epochs or XGBoost rounds only for a quick smoke test, not for final training.
+Optional controls include `--sequence-length`, `--epochs` (default maximum 50 for CNN-BiLSTM), `--patience`, `--batch-size`, `--xgb-rounds`, `--threads`, `--max-data-age-days`, `--games`, `--bets`, `--external`, `--prepared-dir`, and `--output-dir`. CNN training still uses validation-based early stopping, so it may stop before the 50-epoch ceiling when validation loss no longer improves.
 
 ## Live OCR Prediction Lab
 
@@ -33,6 +33,6 @@ Run the separate local dashboard while the OCR logger is running:
 .\.venv\Scripts\python.exe -m training.prediction_lab
 ```
 
-It watches `data/rounds_wal.csv` and opens `http://127.0.0.1:8765`. After five clean OCR rounds, it displays a next-round guess based on the median of up to 14 recent OCR results. It grades the pending guess against the next OCR result and applies a clipped rolling log-error correction; low-confidence OCR, color warnings, and live/history mismatches are excluded from learning. Feedback and state are stored locally in `data/prediction_lab/feedback.sqlite3`.
+It watches `data/rounds_wal.csv` and opens `http://127.0.0.1:8765`. After five clean OCR rounds, it displays a next-round guess based on the median of up to 14 recent OCR results. Each verified result updates an online log-error correction. Low-confidence OCR, color warnings, and live/history mismatches are held for manual confirmation in the dashboard, rather than silently discarded. Feedback and state are stored locally in `data/prediction_lab/feedback.sqlite3`.
 
-The lab deliberately does not use the current CNN-BiLSTM/XGBoost checkpoints because their saved chronological evaluations failed the freshness and baseline quality gate. This is a lightweight feedback calibration, not neural-network retraining, and it does not establish that crash outcomes are predictable. The guess appears as soon as the OCR logger records a result; OCR timing cannot guarantee that it will arrive before a game's five-second countdown.
+The lab deliberately does not use the current CNN-BiLSTM/XGBoost checkpoints because their saved chronological evaluations failed the freshness and baseline quality gate. This is a lightweight online calibration, not neural-network retraining, and it does not establish that crash outcomes are predictable. The guess appears as soon as the OCR logger records a result; OCR timing cannot guarantee that it will arrive before a game's five-second countdown.

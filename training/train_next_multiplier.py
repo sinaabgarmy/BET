@@ -1005,7 +1005,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, default=ROOT / "models" / "next_multiplier")
     parser.add_argument("--prepared-dir", type=Path, default=ROOT / "data" / "training")
     parser.add_argument("--sequence-length", type=int, default=DEFAULT_SEQ_LEN)
-    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--patience", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--xgb-rounds", type=int, default=400)

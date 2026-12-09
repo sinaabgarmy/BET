@@ -92,7 +92,7 @@ class PredictionLabTests(unittest.TestCase):
             finally:
                 lab.close()
 
-    def test_unverified_ocr_result_is_not_used_for_calibration(self):
+    def test_uncertain_ocr_result_can_be_confirmed_and_learned(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)
             ocr_path = data_dir / "rounds_wal.csv"
@@ -105,11 +105,27 @@ class PredictionLabTests(unittest.TestCase):
                 lab.poll_once()
                 append_round(ocr_path, 6, 8.0, confidence=0.4)
                 lab.poll_once()
-                state = lab.state()
+                before = lab.state()
+                review_item = next(
+                    item
+                    for item in before["recent_predictions"]
+                    if item["status"] == "needs_confirmation"
+                )
+                self.assertEqual(before["feedback"]["scored_predictions"], 0)
 
-                self.assertEqual(state["feedback"]["scored_predictions"], 0)
-                self.assertEqual(state["feedback"]["recent_log_bias_correction"], 0)
-                self.assertEqual(state["recent_predictions"][1]["status"], "unverified")
+                lab.confirm_prediction(review_item["id"], 8.0)
+                after = lab.state()
+
+                self.assertEqual(after["feedback"]["scored_predictions"], 1)
+                self.assertGreater(after["feedback"]["recent_log_bias_correction"], 0)
+                self.assertEqual(
+                    next(
+                        item
+                        for item in after["recent_predictions"]
+                        if item["id"] == review_item["id"]
+                    )["status"],
+                    "scored_manual",
+                )
             finally:
                 lab.close()
 

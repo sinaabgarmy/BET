@@ -12,11 +12,15 @@ from training.train_next_multiplier import (
     build_windows,
     chronological_split,
     fit_feature_scaler,
+    _parser,
     load_games,
 )
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_cnn_epoch_ceiling_defaults_to_fifty(self):
+        self.assertEqual(_parser().parse_args([]).epochs, 50)
+
     def test_windows_use_only_completed_rounds_to_predict_the_next(self):
         features = np.array([[10.0], [20.0], [30.0], [40.0], [50.0]])
         multipliers = np.array([1.0, 2.0, 3.0, 4.0, 5.0])

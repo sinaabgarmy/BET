@@ -24,8 +24,9 @@ WINDOW_SIZE = 14
 MIN_HISTORY = 5
 MIN_OCR_CONFIDENCE = 0.75
 CALIBRATION_WINDOW = 20
-MAX_LOG_CORRECTION = 0.35
-UTC = dt.timezone.utc
+MAX_LOG_CORRECTION = 0.75
+LEARNING_RATE = 0.20
+MAX_ERROR_STEP = 0.75
 
 
 @dataclass(frozen=True)
@@ -145,8 +146,45 @@ class PredictionLab:
                 absolute_error REAL,
                 absolute_log_error REAL,
                 signed_log_error REAL,
-                ocr_timestamp TEXT
+                ocr_timestamp TEXT,
+                observed_actual REAL,
+                ocr_confidence REAL,
+                review_reason TEXT
             );
+            """
+        )
+        columns = {
+            str(row["name"])
+            for row in self._connection.execute("PRAGMA table_info(predictions)")
+        }
+        for column, definition in (
+            ("observed_actual", "REAL"),
+            ("ocr_confidence", "REAL"),
+            ("review_reason", "TEXT"),
+        ):
+            if column not in columns:
+                self._connection.execute(
+                    f"ALTER TABLE predictions ADD COLUMN {column} {definition}"
+                )
+        self._connection.execute(
+            """
+            UPDATE predictions
+            SET observed_actual = (
+                    SELECT multiplier FROM ocr_rounds
+                    WHERE timestamp = predictions.ocr_timestamp
+                    ORDER BY rowid LIMIT 1
+                ),
+                ocr_confidence = (
+                    SELECT confidence FROM ocr_rounds
+                    WHERE timestamp = predictions.ocr_timestamp
+                    ORDER BY rowid LIMIT 1
+                ),
+                review_reason = (
+                    SELECT reason FROM ocr_rounds
+                    WHERE timestamp = predictions.ocr_timestamp
+                    ORDER BY rowid LIMIT 1
+                )
+            WHERE status = 'unverified' AND ocr_timestamp IS NOT NULL
             """
         )
         self._connection.commit()
@@ -191,14 +229,48 @@ class PredictionLab:
             "SELECT * FROM predictions WHERE status = 'pending' ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
+    def _learn_from_error(self, signed_log_error: float, prediction_id: int) -> None:
+        previous = self._metadata("log_bias")
+        if previous is None:
+            rows = self._connection.execute(
+                """
+                SELECT signed_log_error FROM predictions
+                WHERE id != ? AND status IN ('scored', 'scored_manual')
+                    AND signed_log_error IS NOT NULL
+                ORDER BY id DESC LIMIT ?
+                """,
+                (prediction_id, CALIBRATION_WINDOW),
+            ).fetchall()
+            current = (
+                statistics.fmean(float(row["signed_log_error"]) for row in rows)
+                if rows
+                else 0.0
+            )
+        else:
+            current = float(previous)
+        bounded_error = max(-MAX_ERROR_STEP, min(MAX_ERROR_STEP, signed_log_error))
+        updated = current + LEARNING_RATE * bounded_error
+        updated = max(-MAX_LOG_CORRECTION, min(MAX_LOG_CORRECTION, updated))
+        self._set_metadata("log_bias", format(updated, ".12g"))
+
     def _grade_pending(self, result: OcrRound) -> None:
         prediction = self._pending_prediction()
         if prediction is None:
             return
         if not result.accepted or result.multiplier is None:
             self._connection.execute(
-                "UPDATE predictions SET status = 'unverified', ocr_timestamp = ? WHERE id = ?",
-                (result.timestamp, prediction["id"]),
+                """
+                UPDATE predictions SET status = 'needs_confirmation',
+                    observed_actual = ?, ocr_confidence = ?, review_reason = ?,
+                    ocr_timestamp = ? WHERE id = ?
+                """,
+                (
+                    result.multiplier,
+                    result.confidence,
+                    result.reason,
+                    result.timestamp,
+                    prediction["id"],
+                ),
             )
             return
 
@@ -221,12 +293,17 @@ class PredictionLab:
                 prediction["id"],
             ),
         )
+        self._learn_from_error(signed_log_error, int(prediction["id"]))
 
     def _log_correction(self) -> float:
+        stored = self._metadata("log_bias")
+        if stored is not None:
+            return float(stored)
         rows = self._connection.execute(
             """
             SELECT signed_log_error FROM predictions
-            WHERE status = 'scored' AND signed_log_error IS NOT NULL
+            WHERE status IN ('scored', 'scored_manual')
+                AND signed_log_error IS NOT NULL
             ORDER BY id DESC LIMIT ?
             """,
             (CALIBRATION_WINDOW,),
@@ -243,7 +320,7 @@ class PredictionLab:
             """
             SELECT multiplier, timestamp FROM ocr_rounds
             WHERE accepted = 1 AND multiplier IS NOT NULL
-            ORDER BY rowid DESC LIMIT ?
+            ORDER BY timestamp DESC, rowid DESC LIMIT ?
             """,
             (WINDOW_SIZE,),
         ).fetchall()
@@ -262,7 +339,7 @@ class PredictionLab:
             VALUES (?, ?, ?, ?, ?, ?, 'pending')
             """,
             (
-                dt.datetime.now(UTC).isoformat(timespec="seconds"),
+                dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
                 estimate,
                 baseline,
                 correction,
@@ -270,6 +347,64 @@ class PredictionLab:
                 str(history[0]["timestamp"]),
             ),
         )
+
+    def confirm_prediction(self, prediction_id: int, actual: float) -> None:
+        if not math.isfinite(actual) or actual < 1:
+            raise ValueError("The confirmed multiplier must be a finite value of at least 1.00")
+
+        with self._lock:
+            prediction = self._connection.execute(
+                "SELECT * FROM predictions WHERE id = ?", (prediction_id,)
+            ).fetchone()
+            if prediction is None:
+                raise ValueError("Prediction was not found")
+            if prediction["status"] not in {"needs_confirmation", "unverified"}:
+                raise ValueError("Only OCR results awaiting confirmation can be corrected")
+            timestamp = prediction["ocr_timestamp"]
+            if not timestamp:
+                raise ValueError("This prediction has no associated OCR result to confirm")
+
+            estimate = float(prediction["estimate"])
+            signed_log_error = math.log(actual) - math.log(estimate)
+            source_round = self._connection.execute(
+                """
+                SELECT round_number FROM ocr_rounds
+                WHERE timestamp = ? ORDER BY rowid LIMIT 1
+                """,
+                (timestamp,),
+            ).fetchone()
+            self._connection.execute(
+                """
+                INSERT OR IGNORE INTO ocr_rounds
+                    (row_key, timestamp, round_number, multiplier, confidence, accepted, reason)
+                VALUES (?, ?, ?, ?, 1.0, 1, '')
+                """,
+                (
+                    f"manual-confirm:{prediction_id}",
+                    timestamp,
+                    str(source_round["round_number"]) if source_round else "",
+                    actual,
+                ),
+            )
+            self._connection.execute(
+                """
+                UPDATE predictions
+                SET status = 'scored_manual', actual = ?, observed_actual = ?,
+                    absolute_error = ?, absolute_log_error = ?, signed_log_error = ?
+                WHERE id = ?
+                """,
+                (
+                    actual,
+                    actual,
+                    abs(actual - estimate),
+                    abs(signed_log_error),
+                    signed_log_error,
+                    prediction_id,
+                ),
+            )
+            self._learn_from_error(signed_log_error, prediction_id)
+            self._create_prediction()
+            self._connection.commit()
 
     def poll_once(self) -> None:
         with self._lock:
@@ -308,8 +443,9 @@ class PredictionLab:
             prediction = self._pending_prediction()
             recent = self._connection.execute(
                 """
-                SELECT id, created_at, estimate, actual, absolute_error,
-                       absolute_log_error, status, ocr_timestamp
+                SELECT id, created_at, estimate, actual, observed_actual,
+                       absolute_error, absolute_log_error, status, ocr_timestamp,
+                       ocr_confidence, review_reason
                 FROM predictions ORDER BY id DESC LIMIT 20
                 """
             ).fetchall()
@@ -317,7 +453,13 @@ class PredictionLab:
                 """
                 SELECT COUNT(*) AS count, AVG(absolute_error) AS mae,
                        AVG(absolute_log_error) AS log_mae
-                FROM predictions WHERE status = 'scored'
+                FROM predictions WHERE status IN ('scored', 'scored_manual')
+                """
+            ).fetchone()
+            review_count = self._connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM predictions
+                WHERE status IN ('needs_confirmation', 'unverified')
                 """
             ).fetchone()
             history = self._connection.execute(
@@ -355,6 +497,7 @@ class PredictionLab:
                 ),
                 "ocr_rows_seen": int(history["count"]),
                 "rejected_ocr_rows": int(rejected["count"]),
+                "predictions_awaiting_review": int(review_count["count"]),
                 "latest_clean_timestamp": history["latest_clean_timestamp"],
                 "feedback": {
                     "scored_predictions": int(metrics["count"]),
@@ -369,8 +512,8 @@ class PredictionLab:
                     "recent_log_bias_correction": round(self._log_correction(), 4),
                 },
                 "method": (
-                    "Median of up to 14 recent OCR-verified multipliers, with a clipped "
-                    "rolling log-error correction learned from prior graded guesses."
+                    "Median of up to 14 recent OCR-verified multipliers, with an online "
+                    "log-error correction updated after every verified or manually confirmed result."
                 ),
                 "historical_models": (
                     "CNN-BiLSTM and XGBoost are not used: their latest chronological "
@@ -386,6 +529,17 @@ class PredictionLab:
                             if row["actual"] is not None
                             else None
                         ),
+                        "observed_actual": (
+                            round(float(row["observed_actual"]), 3)
+                            if row["observed_actual"] is not None
+                            else None
+                        ),
+                        "ocr_confidence": (
+                            round(float(row["ocr_confidence"]), 3)
+                            if row["ocr_confidence"] is not None
+                            else None
+                        ),
+                        "review_reason": row["review_reason"],
                         "absolute_error": (
                             round(float(row["absolute_error"]), 3)
                             if row["absolute_error"] is not None
@@ -428,7 +582,7 @@ th,td{text-align:left;padding:9px 7px;border-bottom:1px solid #26344d}th{color:#
 <div class="metric"><div class="muted">Recent log correction</div><strong id="bias">0</strong></div></div>
 <p id="method" class="muted"></p><p id="models" class="muted"></p></section>
 <section class="card"><h2>Recent guesses</h2><table><thead><tr>
-<th>Time</th><th>Guess</th><th>OCR result</th><th>Absolute error</th><th>Status</th>
+<th>Time</th><th>Guess</th><th>OCR result</th><th>Absolute error</th><th>Status</th><th>Verify OCR</th>
 </tr></thead><tbody id="history"></tbody></table></section>
 <p class="muted" id="ocr-count"></p>
 </main><script>
@@ -436,9 +590,9 @@ const text=(id,value)=>{document.getElementById(id).textContent=value};
 function cell(row,value){const td=document.createElement('td');td.textContent=value;row.appendChild(td)}
 async function refresh(){try{
  const response=await fetch('/api/state',{cache:'no-store'});const d=await response.json();
- text('status',d.status==='ready'?'Guess ready for the next round':d.status==='waiting_for_ocr'?'Waiting for the OCR logger to write rounds_wal.csv':'Collecting at least five clean OCR rounds');
+ text('status',d.status==='ready'?'Guess ready for the next round':d.status==='waiting_for_ocr'?'Waiting for the OCR logger to write rounds_wal.csv':d.predictions_awaiting_review?`${d.predictions_awaiting_review} OCR result(s) need verification`:'Collecting at least five clean OCR rounds');
  text('guess',d.guess?`${d.guess.multiplier.toFixed(2)}x`:'—');
- text('guess-note',d.guess?`Based on ${d.guess.source_rounds} recent clean results; generated ${d.guess.created_at}.`:'A guess appears after enough high-confidence OCR results.');
+ text('guess-note',d.guess?`Median baseline ${d.guess.baseline.toFixed(2)}x; learned correction ${d.guess.log_correction>=0?'+':''}${d.guess.log_correction.toFixed(4)}; based on ${d.guess.source_rounds} clean results. Issued ${d.guess.created_at}.`:'A guess appears after enough high-confidence OCR results.');
  text('scored',d.feedback.scored_predictions);
  text('mae',d.feedback.mean_absolute_error===null?'—':`${d.feedback.mean_absolute_error.toFixed(2)}x`);
  text('log-mae',d.feedback.mean_absolute_log_error===null?'—':d.feedback.mean_absolute_log_error.toFixed(4));
@@ -448,16 +602,42 @@ async function refresh(){try{
  const body=document.getElementById('history');body.replaceChildren();
  for(const item of d.recent_predictions){const row=document.createElement('tr');
   cell(row,item.created_at);cell(row,`${item.estimate.toFixed(2)}x`);
-  cell(row,item.actual===null?'—':`${item.actual.toFixed(2)}x`);
+  cell(row,item.actual===null?(item.observed_actual===null?'—':`${item.observed_actual.toFixed(2)}x (OCR)`):`${item.actual.toFixed(2)}x`);
   cell(row,item.absolute_error===null?'—':`${item.absolute_error.toFixed(2)}x`);
-  cell(row,item.status);body.appendChild(row)}
+  cell(row,item.status);
+  const action=document.createElement('td');
+  if((item.status==='needs_confirmation'||item.status==='unverified')&&item.ocr_timestamp){
+   const input=document.createElement('input');input.type='number';input.min='1';input.step='0.01';
+   input.value=item.observed_actual===null?'':item.observed_actual;
+   input.setAttribute('aria-label',`Correct multiplier for guess ${item.id}`);
+   const button=document.createElement('button');button.textContent='Confirm';
+   button.onclick=()=>confirmResult(item.id,input.value);
+   action.append(input,button);
+   if(item.review_reason)action.title=item.review_reason;
+  }else{action.textContent='—'}
+  row.appendChild(action);body.appendChild(row)}
  }catch(error){text('status',`Dashboard update failed: ${error.message}`)}}
+async function confirmResult(id,value){try{
+ const response=await fetch('/api/confirm',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({prediction_id:id,actual:Number(value)})});
+ const result=await response.json();if(!response.ok)throw new Error(result.error||'Confirmation failed');
+ await refresh();
+ }catch(error){text('status',`Could not confirm result: ${error.message}`)}}
 refresh();setInterval(refresh,1000);
 </script></body></html>"""
 
 
 def make_handler(lab: PredictionLab):
     class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, status_code: int, payload: dict[str, object]) -> None:
+            body = json.dumps(payload, allow_nan=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:
             if self.path == "/":
                 body = PAGE.encode("utf-8")
@@ -474,6 +654,23 @@ def make_handler(lab: PredictionLab):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if self.path != "/api/confirm":
+                self.send_error(404)
+                return
+            try:
+                body_size = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= body_size <= 1024:
+                    raise ValueError("Request body must be between 1 and 1024 bytes")
+                payload = json.loads(self.rfile.read(body_size))
+                prediction_id = int(payload["prediction_id"])
+                actual = float(payload["actual"])
+                lab.confirm_prediction(prediction_id, actual)
+            except (KeyError, TypeError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, {"state": lab.state()})
 
         def log_message(self, *_: object) -> None:
             return
