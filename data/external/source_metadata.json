@@ -1,0 +1,33 @@
+{
+  "dataset_title": "Aviator Casino Crash Data",
+  "creator": "Warui Ngugi",
+  "source_url": "https://www.kaggle.com/datasets/waruingugi/aviator-crash-data",
+  "source_api_url": "https://www.kaggle.com/api/v1/datasets/download/waruingugi/aviator-crash-data",
+  "source_version": 1,
+  "source_license": "MIT (as listed by Kaggle)",
+  "retrieved_at_utc": "2026-12-09T19:17:00+00:00",
+  "filter": "Rows joined through Workers.csv and retained only when platform == 1xbet.",
+  "privacy_reduction": "Worker UUIDs, worker timestamps, room, pod, record IDs, and update timestamps were omitted.",
+  "columns": [
+    "timestamp_utc",
+    "multiplier",
+    "source_platform"
+  ],
+  "records": 320429,
+  "distinct_timestamps": 320429,
+  "source_rows_by_platform": {
+    "bangbet": 399988,
+    "1xbet": 320429
+  },
+  "timestamp_min_utc": "2026-02-16T18:48:56.807158Z",
+  "timestamp_max_utc": "2026-06-02T21:39:52.651439Z",
+  "multiplier_min": "1.00",
+  "multiplier_max": "996789.82",
+  "sha256_csv": "40ba6a36510ca6d3b11619af2100613569438255d4f99834369b85a6e39b2555",
+  "limitations": [
+    "Source records contain round multiplier outcomes only; they do not include bettor counts, cashout counts, bet amounts, or total gains.",
+    "This is external Aviator data and may not be equivalent to the project?s exact game/provider configuration.",
+    "Kept separate from the project logger, XGBoost, and CNN-BiLSTM training datasets; not merged or used for model fitting.",
+    "Kaggle description is source-reported; the data was structurally validated but not independently verified against the operator."
+  ]
+}

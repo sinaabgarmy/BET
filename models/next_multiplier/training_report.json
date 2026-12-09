@@ -1,0 +1,561 @@
+{
+  "generated_at_utc": "2026-12-09T21:15:23+00:00",
+  "goal": "Predict the next completed-round multiplier using only completed prior-round observations.",
+  "target": "log1p(next_multiplier), converted back to multiplier for reported metrics and estimates.",
+  "sequence_length": 14,
+  "split_policy": "Chronological 70% train, 15% validation, 15% test per source; no random shuffling across time.",
+  "training_config": {
+    "cnn_epochs_max": 8,
+    "cnn_early_stopping_patience": 2,
+    "cnn_batch_size": 512,
+    "xgboost_rounds_max": 400,
+    "threads": 8,
+    "seed": 42,
+    "max_data_age_days_for_forecast": 7.0
+  },
+  "prediction_gate": "A point estimate is emitted only if chronological test raw MAE and log-MAE each improve by at least 1% over the training-median baseline, raw R2 is positive, and the latest source round is within max_data_age_days.",
+  "data_quality": {
+    "game_rows": 71625,
+    "external_multiplier_rows": 320429,
+    "bet_rows_read": 25700215,
+    "matched_bet_rows": 25700215,
+    "unmatched_bet_rows": 0,
+    "declared_game_bet_count_sum": 25700215,
+    "observed_bet_rows_sum": 25700215,
+    "unique_winning_user_game_pairs": 12138827,
+    "ocr_logger_clean_rounds_excluded": 42,
+    "ocr_exclusion_reason": "Only 42 cleaned rounds are available; too few for a meaningful chronological model evaluation."
+  },
+  "sources": {
+    "games": {
+      "rounds": 71625,
+      "supervised_samples": 71611,
+      "target_range_utc": [
+        "2020-09-09T03:30:13Z",
+        "2020-09-30T04:00:02Z"
+      ],
+      "split_samples": {
+        "train": 50127,
+        "validation": 10741,
+        "test": 10743
+      },
+      "feature_names": [
+        "log_multiplier",
+        "log_player_count",
+        "log_declared_bet_count",
+        "log_observed_bet_rows",
+        "log_winning_bet_count",
+        "log_unique_winning_users",
+        "log_mean_winning_odds",
+        "log_max_winning_odds",
+        "winning_bet_fraction",
+        "winning_user_fraction",
+        "bets_rows_present",
+        "log_inter_round_seconds",
+        "hour_sin",
+        "hour_cos",
+        "weekday_sin",
+        "weekday_cos"
+      ],
+      "prepared_round_features_csv": "data\\training\\games_round_features.csv",
+      "models": {
+        "xgboost": {
+          "path": "models\\next_multiplier\\xgboost_games.json",
+          "best_iteration": 0,
+          "validation_best_log_rmse": 0.8371926066353967,
+          "test_metrics": {
+            "model": {
+              "multiplier": {
+                "mae": 12.533674100182289,
+                "rmse": 346.1411795586065,
+                "r2": -0.00096612265098317
+              },
+              "log1p_multiplier": {
+                "mae": 0.5733356557233674,
+                "rmse": 0.83124630436785,
+                "r2": -0.00016163763649368335
+              }
+            },
+            "baseline_train_median": {
+              "multiplier": {
+                "mae": 12.346379968351485,
+                "rmse": 346.1731048999931,
+                "r2": -0.0011507736590861128
+              },
+              "log1p_multiplier": {
+                "mae": 0.5213567023075188,
+                "rmse": 0.8788402996716264,
+                "r2": -0.1179713256967343
+              }
+            },
+            "baseline_last_completed_multiplier": {
+              "multiplier": {
+                "mae": 23.52553197430885,
+                "rmse": 489.47457379207384,
+                "r2": -1.0015807443763327
+              },
+              "log1p_multiplier": {
+                "mae": 0.7749765674945187,
+                "rmse": 1.1780104103036428,
+                "r2": -1.0086718555514156
+              }
+            }
+          },
+          "top_gain_features": [
+            [
+              "log_unique_winning_users_lag_3",
+              10.92738151550293
+            ],
+            [
+              "winning_user_fraction_lag_0",
+              10.79331111907959
+            ],
+            [
+              "log_max_winning_odds_lag_10",
+              10.638623237609863
+            ],
+            [
+              "weekday_cos_lag_13",
+              9.705178260803223
+            ],
+            [
+              "log_unique_winning_users_lag_9",
+              9.603669166564941
+            ],
+            [
+              "log_observed_bet_rows_lag_2",
+              9.405041694641113
+            ],
+            [
+              "log_declared_bet_count_lag_2",
+              9.249420166015625
+            ],
+            [
+              "winning_user_fraction_lag_3",
+              8.950311660766602
+            ],
+            [
+              "log_observed_bet_rows_lag_7",
+              8.78476619720459
+            ],
+            [
+              "log_player_count_lag_1",
+              8.571492195129395
+            ],
+            [
+              "log_observed_bet_rows_lag_1",
+              8.547004699707031
+            ],
+            [
+              "log_unique_winning_users_lag_2",
+              8.483356475830078
+            ],
+            [
+              "log_winning_bet_count_lag_0",
+              8.480396270751953
+            ],
+            [
+              "winning_user_fraction_lag_13",
+              8.464000701904297
+            ],
+            [
+              "log_max_winning_odds_lag_11",
+              8.328878402709961
+            ],
+            [
+              "log_player_count_lag_12",
+              8.326766967773438
+            ],
+            [
+              "log_player_count_lag_4",
+              8.286958694458008
+            ],
+            [
+              "log_winning_bet_count_lag_2",
+              8.223125457763672
+            ],
+            [
+              "log_unique_winning_users_lag_1",
+              8.173263549804688
+            ],
+            [
+              "log_winning_bet_count_lag_1",
+              8.058086395263672
+            ]
+          ],
+          "final_fit_samples": 71611,
+          "forecast_quality": {
+            "eligible": false,
+            "status": "not_eligible",
+            "source_data_age_days": 2261.72,
+            "max_data_age_days": 7.0,
+            "raw_mae_improvement_over_median": -0.01517,
+            "log_mae_improvement_over_median": -0.099699,
+            "minimum_required_mae_improvement": 0.01,
+            "reasons": [
+              "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_raw_r2_is_not_positive",
+              "source_data_is_stale"
+            ]
+          },
+          "next_multiplier_prediction": null
+        },
+        "cnn_bilstm": {
+          "path": "models\\next_multiplier\\cnn_bilstm_games.pt",
+          "best_epoch": 1,
+          "best_validation_huber_loss": 0.24628328745974007,
+          "history": [
+            {
+              "epoch": 1,
+              "train_huber_loss": 0.26149520608182464,
+              "validation_huber_loss": 0.24628328745974007
+            },
+            {
+              "epoch": 2,
+              "train_huber_loss": 0.24236089482103532,
+              "validation_huber_loss": 0.24745651770765673
+            },
+            {
+              "epoch": 3,
+              "train_huber_loss": 0.2423173692087431,
+              "validation_huber_loss": 0.2571913905316209
+            }
+          ],
+          "test_metrics": {
+            "model": {
+              "multiplier": {
+                "mae": 12.395394533441563,
+                "rmse": 346.1576032786479,
+                "r2": -0.0010611126628818912
+              },
+              "log1p_multiplier": {
+                "mae": 0.5362026267720251,
+                "rmse": 0.843477510306572,
+                "r2": -0.02981153622312216
+              }
+            },
+            "baseline_train_median": {
+              "multiplier": {
+                "mae": 12.346379968351485,
+                "rmse": 346.1731048999931,
+                "r2": -0.0011507736590861128
+              },
+              "log1p_multiplier": {
+                "mae": 0.5213567023075188,
+                "rmse": 0.8788402996716264,
+                "r2": -0.1179713256967343
+              }
+            },
+            "baseline_last_completed_multiplier": {
+              "multiplier": {
+                "mae": 23.52553197430885,
+                "rmse": 489.47457379207384,
+                "r2": -1.0015807443763327
+              },
+              "log1p_multiplier": {
+                "mae": 0.7749765674945187,
+                "rmse": 1.1780104103036428,
+                "r2": -1.0086718555514156
+              }
+            }
+          },
+          "device": "cpu",
+          "final_fit_samples": 71611,
+          "final_fit_epochs": 1,
+          "forecast_quality": {
+            "eligible": false,
+            "status": "not_eligible",
+            "source_data_age_days": 2261.72,
+            "max_data_age_days": 7.0,
+            "raw_mae_improvement_over_median": -0.00397,
+            "log_mae_improvement_over_median": -0.028476,
+            "minimum_required_mae_improvement": 0.01,
+            "reasons": [
+              "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_raw_r2_is_not_positive",
+              "source_data_is_stale"
+            ]
+          },
+          "next_multiplier_prediction": null
+        }
+      },
+      "provenance": {
+        "input_rounds": 71625,
+        "uses_bet_aggregates": true,
+        "games_csv": "E:\\My Vault\\Wallet\\Wallet_Helper_Recovery\\CodeBase\\Crash\\data\\games.csv",
+        "bets_csv": "E:\\My Vault\\Wallet\\Wallet_Helper_Recovery\\CodeBase\\Crash\\data\\bets.csv",
+        "bet_aggregation": {
+          "rows_read": 25700215,
+          "matched_rows": 25700215,
+          "unmatched_game_rows": 0,
+          "rows_with_missing_user_id": 0,
+          "unrecognized_status_rows": 0,
+          "unique_winning_user_game_pairs": 12138827
+        },
+        "cashout_people_proxy": "distinct user_id values with bet_status=win; raw IDs and usernames are not exported"
+      }
+    },
+    "aviator_1xbet": {
+      "rounds": 320429,
+      "supervised_samples": 320415,
+      "target_range_utc": [
+        "2026-02-16T18:48:56Z",
+        "2026-06-02T21:39:52Z"
+      ],
+      "split_samples": {
+        "train": 224290,
+        "validation": 48062,
+        "test": 48063
+      },
+      "feature_names": [
+        "log_multiplier",
+        "log_inter_round_seconds",
+        "hour_sin",
+        "hour_cos",
+        "weekday_sin",
+        "weekday_cos"
+      ],
+      "prepared_round_features_csv": "data\\training\\aviator_1xbet_round_features.csv",
+      "models": {
+        "xgboost": {
+          "path": "models\\next_multiplier\\xgboost_aviator_1xbet.json",
+          "best_iteration": 0,
+          "validation_best_log_rmse": 0.8310811962811033,
+          "test_metrics": {
+            "model": {
+              "multiplier": {
+                "mae": 10.941473849992594,
+                "rmse": 296.01252859239787,
+                "r2": -0.0009583357167308737
+              },
+              "log1p_multiplier": {
+                "mae": 0.576547645829093,
+                "rmse": 0.8312286736679086,
+                "r2": 2.5497893669457206e-05
+              }
+            },
+            "baseline_train_median": {
+              "multiplier": {
+                "mae": 10.75090672658802,
+                "rmse": 296.0448607832288,
+                "r2": -0.0011770085109139572
+              },
+              "log1p_multiplier": {
+                "mae": 0.5230334217001535,
+                "rmse": 0.8797852322135,
+                "r2": -0.12021460296423747
+              }
+            },
+            "baseline_last_completed_multiplier": {
+              "multiplier": {
+                "mae": 20.278933067016208,
+                "rmse": 418.5192146574893,
+                "r2": -1.0009056866242543
+              },
+              "log1p_multiplier": {
+                "mae": 0.7706227247305913,
+                "rmse": 1.173696930185989,
+                "r2": -0.9937001042922515
+              }
+            }
+          },
+          "top_gain_features": [
+            [
+              "weekday_cos_lag_4",
+              15.807781219482422
+            ],
+            [
+              "hour_cos_lag_9",
+              10.303462982177734
+            ],
+            [
+              "weekday_cos_lag_9",
+              9.764118194580078
+            ],
+            [
+              "hour_cos_lag_1",
+              9.318089485168457
+            ],
+            [
+              "hour_cos_lag_5",
+              8.410058975219727
+            ],
+            [
+              "hour_sin_lag_2",
+              7.883238792419434
+            ],
+            [
+              "hour_sin_lag_6",
+              7.861273765563965
+            ],
+            [
+              "hour_sin_lag_5",
+              7.791725158691406
+            ],
+            [
+              "hour_sin_lag_8",
+              7.615804672241211
+            ],
+            [
+              "hour_cos_lag_8",
+              7.384495735168457
+            ],
+            [
+              "hour_sin_lag_1",
+              7.148062705993652
+            ],
+            [
+              "log_inter_round_seconds_lag_0",
+              7.045304298400879
+            ],
+            [
+              "log_multiplier_lag_6",
+              6.878424644470215
+            ],
+            [
+              "hour_cos_lag_0",
+              6.840174198150635
+            ],
+            [
+              "log_inter_round_seconds_lag_6",
+              6.835397720336914
+            ],
+            [
+              "log_multiplier_lag_11",
+              6.821977615356445
+            ],
+            [
+              "log_inter_round_seconds_lag_5",
+              6.791078567504883
+            ],
+            [
+              "hour_sin_lag_0",
+              6.770229339599609
+            ],
+            [
+              "log_multiplier_lag_3",
+              6.768884658813477
+            ],
+            [
+              "log_inter_round_seconds_lag_8",
+              6.685025215148926
+            ]
+          ],
+          "final_fit_samples": 320415,
+          "forecast_quality": {
+            "eligible": false,
+            "status": "not_eligible",
+            "source_data_age_days": 189.98,
+            "max_data_age_days": 7.0,
+            "raw_mae_improvement_over_median": -0.017726,
+            "log_mae_improvement_over_median": -0.102315,
+            "minimum_required_mae_improvement": 0.01,
+            "reasons": [
+              "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_raw_r2_is_not_positive",
+              "source_data_is_stale"
+            ]
+          },
+          "next_multiplier_prediction": null
+        },
+        "cnn_bilstm": {
+          "path": "models\\next_multiplier\\cnn_bilstm_aviator_1xbet.pt",
+          "best_epoch": 1,
+          "best_validation_huber_loss": 0.24441474544985117,
+          "history": [
+            {
+              "epoch": 1,
+              "train_huber_loss": 0.25062200863041717,
+              "validation_huber_loss": 0.24441474544985117
+            },
+            {
+              "epoch": 2,
+              "train_huber_loss": 0.24526464461900255,
+              "validation_huber_loss": 0.2461096759457539
+            },
+            {
+              "epoch": 3,
+              "train_huber_loss": 0.24496698250987525,
+              "validation_huber_loss": 0.25077881523434387
+            }
+          ],
+          "test_metrics": {
+            "model": {
+              "multiplier": {
+                "mae": 10.815504610618495,
+                "rmse": 296.02653530712314,
+                "r2": -0.001053064609654708
+              },
+              "log1p_multiplier": {
+                "mae": 0.5426592571241187,
+                "rmse": 0.8396344273543138,
+                "r2": -0.020301133993349207
+              }
+            },
+            "baseline_train_median": {
+              "multiplier": {
+                "mae": 10.75090672658802,
+                "rmse": 296.0448607832288,
+                "r2": -0.0011770085109139572
+              },
+              "log1p_multiplier": {
+                "mae": 0.5230334217001535,
+                "rmse": 0.8797852322135,
+                "r2": -0.12021460296423747
+              }
+            },
+            "baseline_last_completed_multiplier": {
+              "multiplier": {
+                "mae": 20.278933067016208,
+                "rmse": 418.5192146574893,
+                "r2": -1.0009056866242543
+              },
+              "log1p_multiplier": {
+                "mae": 0.7706227247305913,
+                "rmse": 1.173696930185989,
+                "r2": -0.9937001042922515
+              }
+            }
+          },
+          "device": "cpu",
+          "final_fit_samples": 320415,
+          "final_fit_epochs": 1,
+          "forecast_quality": {
+            "eligible": false,
+            "status": "not_eligible",
+            "source_data_age_days": 189.98,
+            "max_data_age_days": 7.0,
+            "raw_mae_improvement_over_median": -0.006009,
+            "log_mae_improvement_over_median": -0.037523,
+            "minimum_required_mae_improvement": 0.01,
+            "reasons": [
+              "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+              "test_raw_r2_is_not_positive",
+              "source_data_is_stale"
+            ]
+          },
+          "next_multiplier_prediction": null
+        }
+      },
+      "provenance": {
+        "input_rounds": 320429,
+        "uses_bet_aggregates": false,
+        "external_csv": "E:\\My Vault\\Wallet\\Wallet_Helper_Recovery\\CodeBase\\Crash\\data\\external\\aviator_1xbet_multipliers.csv",
+        "source_metadata": "E:\\My Vault\\Wallet\\Wallet_Helper_Recovery\\CodeBase\\Crash\\data\\external\\source_metadata.json",
+        "note": "This source has no bettor or cashout fields and is trained separately."
+      }
+    }
+  },
+  "caveats": [
+    "The 2020 games.csv data and 2026 1XBET Aviator data are separate game/platform sources and are trained as separate models.",
+    "The game-level monetary amount fields are excluded because their currency units are mixed or unspecified.",
+    "bet_status=win is treated as a successful cashout proxy; unique winning user IDs are counted per game, but no operator-side semantics were provided.",
+    "The small OCR logger dataset is excluded from training to avoid overfitting.",
+    "Historical predictive performance does not establish that outcomes are predictable or that a model can improve betting results."
+  ],
+  "elapsed_seconds": 268.83
+}

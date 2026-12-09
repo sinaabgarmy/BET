@@ -1,0 +1,38 @@
+# Next-multiplier training
+
+Run from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-training.txt
+.\.venv\Scripts\python.exe -m training.train_next_multiplier
+```
+
+The trainer reads `data/games.csv`, aggregates `data/bets.csv` in a streaming pass, and reads `data/external/aviator_1xbet_multipliers.csv`. It ignores `games.csv.zip` because it is a duplicate archive of `games.csv`. It never exports bet usernames or user IDs; those identifiers are used only transiently to count distinct winners per game and are pseudonymized in a temporary SQLite database that is deleted when aggregation finishes.
+
+Outputs:
+
+- `data/training/games_round_features.csv`
+- `data/training/aviator_1xbet_round_features.csv`
+- `models/next_multiplier/training_report.json`
+- `models/next_multiplier/latest_predictions.json`
+- One XGBoost JSON model, one CNN-BiLSTM PyTorch checkpoint, and a scaler file per source.
+
+The two game sources are trained separately: the local 2020 dataset contains round-level bettor/bet counts and winning-bet records, while the external 1XBET dataset contains multipliers only. Features from each completed round are used to predict the following round; future-round fields are not inputs. Evaluation uses chronological 70/15/15 train/validation/test splits and includes median and last-result baselines. The final saved models are refit on all rows after the held-out evaluation.
+
+The winning-user count is only a proxy for people cashing out: it counts distinct `user_id` values whose row has `bet_status=win`. The project has only 42 cleaned OCR rounds, which is not enough for meaningful model evaluation, so those rows are reported as excluded rather than mixed into these larger sources.
+
+The trainer withholds point estimates unless a model's chronological test raw-MAE and log-MAE each improve by at least 1% over the training-median baseline, its raw R² is positive, and the newest source round is no more than seven days old. Change the freshness limit with `--max-data-age-days`. This is a minimum quality gate, not proof that future outcomes are predictable or that a model can improve betting results.
+
+Optional controls include `--sequence-length`, `--epochs`, `--patience`, `--batch-size`, `--xgb-rounds`, `--threads`, `--max-data-age-days`, `--games`, `--bets`, `--external`, `--prepared-dir`, and `--output-dir`. Use fewer epochs or XGBoost rounds only for a quick smoke test, not for final training.
+
+## Live OCR Prediction Lab
+
+Run the separate local dashboard while the OCR logger is running:
+
+```powershell
+.\.venv\Scripts\python.exe -m training.prediction_lab
+```
+
+It watches `data/rounds_wal.csv` and opens `http://127.0.0.1:8765`. After five clean OCR rounds, it displays a next-round guess based on the median of up to 14 recent OCR results. It grades the pending guess against the next OCR result and applies a clipped rolling log-error correction; low-confidence OCR, color warnings, and live/history mismatches are excluded from learning. Feedback and state are stored locally in `data/prediction_lab/feedback.sqlite3`.
+
+The lab deliberately does not use the current CNN-BiLSTM/XGBoost checkpoints because their saved chronological evaluations failed the freshness and baseline quality gate. This is a lightweight feedback calibration, not neural-network retraining, and it does not establish that crash outcomes are predictable. The guess appears as soon as the OCR logger records a result; OCR timing cannot guarantee that it will arrive before a game's five-second countdown.

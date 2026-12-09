@@ -4,6 +4,7 @@ __pycache__/
 .idea/
 .env
 state.json
+data/prediction_lab/
 storage-state.json
 raw_messages.jsonl
 crash_data.csv

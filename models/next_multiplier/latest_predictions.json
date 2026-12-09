@@ -1,0 +1,88 @@
+{
+  "games": {
+    "source": "games",
+    "latest_completed_round_utc": "2020-09-30T04:00:02Z",
+    "observed_rounds": 71625,
+    "prediction_status": "not_eligible",
+    "predictions": {
+      "xgboost_multiplier": null,
+      "cnn_bilstm_multiplier": null
+    },
+    "model_quality": {
+      "xgboost": {
+        "eligible": false,
+        "status": "not_eligible",
+        "source_data_age_days": 2261.72,
+        "max_data_age_days": 7.0,
+        "raw_mae_improvement_over_median": -0.01517,
+        "log_mae_improvement_over_median": -0.099699,
+        "minimum_required_mae_improvement": 0.01,
+        "reasons": [
+          "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_raw_r2_is_not_positive",
+          "source_data_is_stale"
+        ]
+      },
+      "cnn_bilstm": {
+        "eligible": false,
+        "status": "not_eligible",
+        "source_data_age_days": 2261.72,
+        "max_data_age_days": 7.0,
+        "raw_mae_improvement_over_median": -0.00397,
+        "log_mae_improvement_over_median": -0.028476,
+        "minimum_required_mae_improvement": 0.01,
+        "reasons": [
+          "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_raw_r2_is_not_positive",
+          "source_data_is_stale"
+        ]
+      }
+    },
+    "warning": "Point estimates are withheld unless a model materially beats the median baseline on chronological holdout data and the source data is recent."
+  },
+  "aviator_1xbet": {
+    "source": "aviator_1xbet",
+    "latest_completed_round_utc": "2026-06-02T21:39:52Z",
+    "observed_rounds": 320429,
+    "prediction_status": "not_eligible",
+    "predictions": {
+      "xgboost_multiplier": null,
+      "cnn_bilstm_multiplier": null
+    },
+    "model_quality": {
+      "xgboost": {
+        "eligible": false,
+        "status": "not_eligible",
+        "source_data_age_days": 189.98,
+        "max_data_age_days": 7.0,
+        "raw_mae_improvement_over_median": -0.017726,
+        "log_mae_improvement_over_median": -0.102315,
+        "minimum_required_mae_improvement": 0.01,
+        "reasons": [
+          "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_raw_r2_is_not_positive",
+          "source_data_is_stale"
+        ]
+      },
+      "cnn_bilstm": {
+        "eligible": false,
+        "status": "not_eligible",
+        "source_data_age_days": 189.98,
+        "max_data_age_days": 7.0,
+        "raw_mae_improvement_over_median": -0.006009,
+        "log_mae_improvement_over_median": -0.037523,
+        "minimum_required_mae_improvement": 0.01,
+        "reasons": [
+          "test_raw_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_log_mae_is_not_at_least_1_percent_better_than_median_baseline",
+          "test_raw_r2_is_not_positive",
+          "source_data_is_stale"
+        ]
+      }
+    },
+    "warning": "Point estimates are withheld unless a model materially beats the median baseline on chronological holdout data and the source data is recent."
+  }
+}
