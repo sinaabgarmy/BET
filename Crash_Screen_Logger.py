@@ -26,6 +26,8 @@ Key Features:
 from __future__ import annotations
 
 import argparse
+import atexit
+import csv
 import collections
 import dataclasses
 import datetime as dt
@@ -217,7 +219,7 @@ def default_config_dict() -> Dict[str, Any]:
             "post_crash_window_sec": 4.0,
             "pixel_diff_skip_threshold": 1.2,
             "secondary_pixel_diff_threshold": 1.5,
-            "excel_save_interval_sec": 10.0,
+            "excel_save_interval_sec": 3.0,
             "log_live_ticks": True,
         },
         "validation": {
@@ -239,7 +241,7 @@ def default_config_dict() -> Dict[str, Any]:
                 "newest_position": "first",
                 "multiplier": {"left": 1365, "top": 315, "width": 365, "height": 155},
                 "bettors": {"left": 1280, "top": 550, "width": 66, "height": 32},
-                "bet_amount": {"left": 1838, "top": 550, "width": 52, "height": 32},
+                "bet_amount": {"left": 1844, "top": 550, "width": 46, "height": 32},
                 "results_history": {"left": 1205, "top": 632, "width": 605, "height": 42},
                 "results_label": None,
             },
@@ -336,6 +338,35 @@ def extract_white_text_mask(bgr: np.ndarray, min_v: int = 140, max_s: int = 75) 
     # Fallback if the digits are slightly dimmer than expected
     if int(np.count_nonzero(mask)) < 12:
         mask = np.where((v >= 100) & (s <= 95), v, 0).astype(np.uint8)
+    return remove_left_edge_icon(mask)
+
+
+def remove_left_edge_icon(mask: np.ndarray, min_gap_px: int = 2) -> np.ndarray:
+    """
+    Strip any white icon sliver touching the left border (x <= 1) when separated
+    by a blank vertical gap from the digits to its right. Prevents '[coins] 0'
+    from being misread as '10'.
+    """
+    if mask is None or mask.size == 0:
+        return mask
+    col_active = np.any(mask > 0, axis=0)
+    if not col_active[0] and (len(col_active) < 2 or not col_active[1]):
+        return mask
+    # Find end of the left-border run
+    w = len(col_active)
+    idx = 0
+    while idx < w and col_active[idx]:
+        idx += 1
+    # Count blank gap immediately after the left-border run
+    gap_start = idx
+    while idx < w and not col_active[idx]:
+        idx += 1
+    gap_len = idx - gap_start
+    # If there is a real digit component to the right after a gap, erase the left sliver
+    if gap_len >= min_gap_px and idx < w and np.any(col_active[idx:]):
+        cleaned = mask.copy()
+        cleaned[:, :gap_start] = 0
+        return cleaned
     return mask
 
 
@@ -1127,6 +1158,8 @@ class ExcelLogger:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._rounds_wal = self.path.parent / "rounds_wal.csv"
+        self._ticks_wal = self.path.parent / "ticks_wal.csv"
         self._dirty = False
         self._last_save_ts = time.monotonic()
 
@@ -1167,6 +1200,17 @@ class ExcelLogger:
         ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
         return ws
 
+    @staticmethod
+    def _append_wal(wal_path: Path, headers: List[str], row: List[Any]) -> None:
+        is_new = not wal_path.exists() or wal_path.stat().st_size == 0
+        with wal_path.open("a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if is_new:
+                w.writerow(headers)
+            w.writerow(row)
+            f.flush()
+            os.fsync(f.fileno())
+
     def log_round(
         self,
         round_num: int,
@@ -1183,7 +1227,7 @@ class ExcelLogger:
         profile_name: str,
     ) -> None:
         ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        self.ws_rounds.append([
+        row = [
             ts,
             round_num,
             result_text,
@@ -1197,7 +1241,9 @@ class ExcelLogger:
             color_status,
             round(conf, 3),
             profile_name,
-        ])
+        ]
+        self._append_wal(self._rounds_wal, self.ROUNDS_HEADERS, row)
+        self.ws_rounds.append(row)
         self._dirty = True
         self.save(force=True)
 
@@ -1236,7 +1282,7 @@ class ExcelLogger:
         fps: float,
     ) -> None:
         ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        self.ws_ticks.append([
+        row = [
             ts,
             round_num,
             mult_text,
@@ -1247,7 +1293,9 @@ class ExcelLogger:
             round(conf, 3),
             variant,
             round(fps, 1),
-        ])
+        ]
+        self._append_wal(self._ticks_wal, self.TICKS_HEADERS, row)
+        self.ws_ticks.append(row)
         self._dirty = True
 
     def log_rejection(
@@ -1271,7 +1319,12 @@ class ExcelLogger:
             return
         tmp_path = self.path.with_name(self.path.stem + ".tmp" + self.path.suffix)
         self.wb.save(tmp_path)
-        os.replace(tmp_path, self.path)
+        try:
+            os.replace(tmp_path, self.path)
+        except PermissionError:
+            # Target .xlsx is open/locked in Excel on Windows; save to autosave so zero data is lost
+            autosave = self.path.with_name(self.path.stem + "_autosave" + self.path.suffix)
+            os.replace(tmp_path, autosave)
         self._dirty = False
         self._last_save_ts = time.monotonic()
 
@@ -1435,9 +1488,26 @@ class CrashScreenLogger:
         self._last_secondary_ts: float = 0.0
         self._last_crash_ts: float = 0.0
         self._running = True
+        self._shutdown_done = False
 
     def stop(self) -> None:
         self._running = False
+
+    def shutdown_safely(self) -> None:
+        """Idempotent zero-loss shutdown: flush Excel and export ready-to-train .xlsx datasets."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._running = False
+        try:
+            self.excel.save(force=True)
+            print(
+                f"\n\n{Fore.GREEN}[SAVED]{Style.RESET_ALL} Excel safely flushed to {self.excel.path.resolve()}. "
+                f"Total rounds logged: {len(self.all_logged_results)} | Rejections: {dict(self.rejections)}"
+            )
+            self._export_datasets_quietly()
+        except Exception as exc:
+            print(f"\n{Fore.RED}[SHUTDOWN WARN]{Style.RESET_ALL} Error during final flush: {exc}")
 
     @staticmethod
     def _grab_bgr(sct: Any, box: RegionBox) -> np.ndarray:
@@ -1451,6 +1521,14 @@ class CrashScreenLogger:
         diff = float(np.mean(np.abs(curr.astype(np.float32) - prev.astype(np.float32))))
         return diff >= threshold
 
+    @staticmethod
+    def _foreground_changed(prev: Optional[np.ndarray], curr: np.ndarray, min_changed_px: int = 4) -> bool:
+        """Detect even a single-digit change in small counters (prevents stuck readings)."""
+        if prev is None or prev.shape != curr.shape:
+            return True
+        changed = int(np.count_nonzero(np.abs(curr.astype(np.int16) - prev.astype(np.int16)) > 30))
+        return changed >= min_changed_px
+
     def _current_fps(self) -> float:
         if len(self._fps_window) < 2:
             return 0.0
@@ -1462,9 +1540,10 @@ class CrashScreenLogger:
         res = export_ml_datasets(self.excel.path, self.data_dir, seq_len=self.ml_seq_len)
         if res.get("status") == "ok":
             print(
-                f"{Fore.GREEN}[ML DATASETS]{Style.RESET_ALL} Updated in {self.data_dir.resolve()} -> "
-                f"XGBoost: {res['tabular_rows']} rows x {res['num_features']} features | "
-                f"CNN-BiLSTM: {res['sequence_shape']}"
+                f"{Fore.GREEN}[ML DATASETS]{Style.RESET_ALL} Saved .xlsx datasets in {self.data_dir.resolve()} -> "
+                f"XGBoost: {res['tabular_rows']} rows | "
+                f"CNN-BiLSTM (.xlsx): train={res['sequence_shapes']['train']}, "
+                f"val={res['sequence_shapes']['val']}, test={res['sequence_shapes']['test']}"
             )
 
     def _poll_multiplier(self, sct: Any, now_ts: float) -> None:
@@ -1612,7 +1691,7 @@ class CrashScreenLogger:
         if self.profile.bettors is not None:
             bet_bgr = self._grab_bgr(sct, self.profile.bettors)
             bet_mask = extract_white_text_mask(bet_bgr)
-            if self._pixels_changed(self._prev_bettors_mask, bet_mask, self.sec_pixel_diff) or self.bettors_consensus.confirmed is None:
+            if self._foreground_changed(self._prev_bettors_mask, bet_mask) or self.bettors_consensus.confirmed is None:
                 self._prev_bettors_mask = bet_mask
                 bet_res = self.ocr.read_single_field(
                     bet_bgr,
@@ -1641,7 +1720,7 @@ class CrashScreenLogger:
         if self.profile.bet_amount is not None:
             amt_bgr = self._grab_bgr(sct, self.profile.bet_amount)
             amt_mask = extract_white_text_mask(amt_bgr)
-            if self._pixels_changed(self._prev_bet_amount_mask, amt_mask, self.sec_pixel_diff) or self.bet_amount_consensus.confirmed is None:
+            if self._foreground_changed(self._prev_bet_amount_mask, amt_mask) or self.bet_amount_consensus.confirmed is None:
                 self._prev_bet_amount_mask = amt_mask
                 amt_res = self.ocr.read_single_field(
                     amt_bgr,
@@ -1804,12 +1883,7 @@ class CrashScreenLogger:
                 if sleep_time > 0.002:
                     time.sleep(sleep_time)
 
-        self.excel.save(force=True)
-        print(
-            f"\n\n{Fore.GREEN}[SAVED]{Style.RESET_ALL} Excel flushed to {self.excel.path.resolve()}. "
-            f"Total rounds logged: {len(self.all_logged_results)} | Rejections: {dict(self.rejections)}"
-        )
-        self._export_datasets_quietly()
+        self.shutdown_safely()
 
 
 # ---------------------------------------------------------------------------
@@ -1902,16 +1976,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         debug_rois=args.debug_rois,
     )
 
-    def _handle_sigint(_sig: int, _frame: Any) -> None:
+    atexit.register(logger.shutdown_safely)
+
+    def _handle_signal(_sig: int, _frame: Any) -> None:
         logger.stop()
 
-    signal.signal(signal.SIGINT, _handle_sigint)
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _handle_signal)
+            except (ValueError, OSError):
+                pass
+
     try:
         logger.run()
     except KeyboardInterrupt:
-        logger.stop()
-        logger.excel.save(force=True)
-        logger._export_datasets_quietly()
+        logger.shutdown_safely()
+    finally:
+        logger.shutdown_safely()
     return 0
 
 
