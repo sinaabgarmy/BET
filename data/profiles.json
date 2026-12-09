@@ -1,0 +1,127 @@
+{
+  "screen_reference": {
+    "width": 1917,
+    "height": 1078,
+    "window_x_start": 1105
+  },
+  "ocr": {
+    "use_gpu": "auto",
+    "upscale_factor": 3.5,
+    "max_single_height_px": 72,
+    "max_history_height_px": 110,
+    "border_px": 16,
+    "fast_accept_confidence": 0.8,
+    "use_recognize_fast_path": true,
+    "min_confidence": 0.35,
+    "preprocess_variants": {
+      "multiplier": [
+        "hsv_v_otsu",
+        "hsv_v_clahe",
+        "hsv_v_adaptive",
+        "hsv_v_otsu_inv"
+      ],
+      "bettors": [
+        "white_text_otsu",
+        "white_text_inv",
+        "hsv_v_otsu",
+        "hsv_v_clahe"
+      ],
+      "bet_amount": [
+        "white_text_otsu",
+        "white_text_inv",
+        "hsv_v_otsu",
+        "hsv_v_clahe"
+      ],
+      "results_history": [
+        "hsv_v_clahe",
+        "hsv_v_otsu",
+        "hsv_v_adaptive",
+        "hsv_v_otsu_inv"
+      ],
+      "results_label": [
+        "hsv_v_otsu",
+        "hsv_v_clahe",
+        "hsv_v_adaptive"
+      ]
+    }
+  },
+  "timing": {
+    "multiplier_target_hz": 8.0,
+    "secondary_poll_interval_sec": 0.45,
+    "post_crash_history_poll_sec": 0.25,
+    "post_crash_window_sec": 4.0,
+    "pixel_diff_skip_threshold": 1.2,
+    "secondary_pixel_diff_threshold": 1.5,
+    "excel_save_interval_sec": 10.0,
+    "log_live_ticks": true
+  },
+  "validation": {
+    "consensus_frames": 3,
+    "history_reinit_every_n_rounds": 7,
+    "ml_seq_len": 14,
+    "label_fuzzy_min": 0.8,
+    "color_boundary_tolerance": 0.15,
+    "multiplier_max_jump_ratio": 3.0,
+    "multiplier_max_abs_jump_per_sec": 150.0,
+    "multiplier_min_value": 1.0,
+    "multiplier_max_value": 100000.0,
+    "crash_red_min_ratio": 0.12
+  },
+  "profiles": {
+    "collapsed": {
+      "name": "collapsed",
+      "panel_state": "collapsed",
+      "newest_position": "first",
+      "multiplier": {
+        "left": 1365,
+        "top": 315,
+        "width": 365,
+        "height": 155
+      },
+      "bettors": {
+        "left": 1280,
+        "top": 550,
+        "width": 66,
+        "height": 32
+      },
+      "bet_amount": {
+        "left": 1838,
+        "top": 550,
+        "width": 52,
+        "height": 32
+      },
+      "results_history": {
+        "left": 1205,
+        "top": 632,
+        "width": 605,
+        "height": 42
+      },
+      "results_label": null
+    },
+    "expanded": {
+      "name": "expanded",
+      "panel_state": "expanded",
+      "newest_position": "first",
+      "multiplier": {
+        "left": 1365,
+        "top": 315,
+        "width": 365,
+        "height": 155
+      },
+      "bettors": null,
+      "bet_amount": null,
+      "results_history": {
+        "left": 1205,
+        "top": 470,
+        "width": 690,
+        "height": 190
+      },
+      "results_label": {
+        "left": 1480,
+        "top": 660,
+        "width": 150,
+        "height": 38
+      }
+    }
+  }
+}

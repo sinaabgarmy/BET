@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.idea/
+.env
+state.json
+storage-state.json
+raw_messages.jsonl
+crash_data.csv
+crash_data.xlsx
+*.bak
