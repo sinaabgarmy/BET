@@ -12,7 +12,7 @@
       "xgboost": {
         "eligible": false,
         "status": "not_eligible",
-        "source_data_age_days": 2262.38,
+        "source_data_age_days": 2262.41,
         "max_data_age_days": 7.0,
         "raw_mae_improvement_over_median": -0.01517,
         "log_mae_improvement_over_median": -0.099699,
@@ -27,7 +27,7 @@
       "cnn_bilstm": {
         "eligible": false,
         "status": "not_eligible",
-        "source_data_age_days": 2262.38,
+        "source_data_age_days": 2262.41,
         "max_data_age_days": 7.0,
         "raw_mae_improvement_over_median": -0.00397,
         "log_mae_improvement_over_median": -0.028476,
@@ -55,7 +55,7 @@
       "xgboost": {
         "eligible": false,
         "status": "not_eligible",
-        "source_data_age_days": 190.65,
+        "source_data_age_days": 190.67,
         "max_data_age_days": 7.0,
         "raw_mae_improvement_over_median": -0.017726,
         "log_mae_improvement_over_median": -0.102315,
@@ -70,7 +70,7 @@
       "cnn_bilstm": {
         "eligible": false,
         "status": "not_eligible",
-        "source_data_age_days": 190.65,
+        "source_data_age_days": 190.67,
         "max_data_age_days": 7.0,
         "raw_mae_improvement_over_median": -0.006009,
         "log_mae_improvement_over_median": -0.037523,
