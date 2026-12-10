@@ -27,12 +27,18 @@ Optional controls include `--sequence-length`, `--epochs` (default maximum 50 fo
 
 ## Live OCR Prediction Lab
 
-Run the separate local dashboard while the OCR logger is running:
+First calibrate the numeric countdown region once (select tightly around the displayed digit in the OpenCV window):
+
+```powershell
+.\.venv\Scripts\python.exe -m training.prediction_lab --calibrate-countdown
+```
+
+Then run the separate local dashboard alongside the OCR logger:
 
 ```powershell
 .\.venv\Scripts\python.exe -m training.prediction_lab
 ```
 
-It watches `data/rounds_wal.csv` and opens `http://127.0.0.1:8765`. After five clean OCR rounds, it displays a next-round guess based on the median of up to 14 recent OCR results. Each verified result updates an online log-error correction. Low-confidence OCR, color warnings, and live/history mismatches are held for manual confirmation in the dashboard, rather than silently discarded. Feedback and state are stored locally in `data/prediction_lab/feedback.sqlite3`.
+It watches `data/rounds_wal.csv` and opens `http://127.0.0.1:8765`. After five clean OCR rounds, it displays a next-round guess based on the median of up to 14 recent OCR results. With a calibrated region, it OCRs the visible 1–5 countdown and syncs once after the digit is stable across two reads; the dashboard shows detection and sync status. Use **Sync guess now (at countdown)** as a fallback or to refresh manually. Each verified result updates an online log-error correction. Low-confidence OCR, color warnings, and live/history mismatches are held for manual confirmation in the dashboard, rather than silently discarded. Feedback and state are stored locally in `data/prediction_lab/feedback.sqlite3`; the countdown region is saved in `data/prediction_lab/countdown_roi.json`.
 
-The lab deliberately does not use the current CNN-BiLSTM/XGBoost checkpoints because their saved chronological evaluations failed the freshness and baseline quality gate. This is a lightweight online calibration, not neural-network retraining, and it does not establish that crash outcomes are predictable. The guess appears as soon as the OCR logger records a result; OCR timing cannot guarantee that it will arrive before a game's five-second countdown.
+The lab deliberately does not use the current CNN-BiLSTM/XGBoost checkpoints because their saved chronological evaluations failed the freshness and baseline quality gate. This is a lightweight online calibration, not neural-network retraining, and it does not establish that crash outcomes are predictable. Countdown OCR timing depends on the selected region, screen capture, and OCR latency; verify the displayed sync status and keep the manual action available.

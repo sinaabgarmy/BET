@@ -25,7 +25,7 @@ Install the training dependencies and run both models from the repository root:
 
 The trainer uses the local `games.csv`/`bets.csv` pair and the external 1XBET multiplier file as separate sources, writes prepared round-feature CSVs under `data/training/`, and saves model artifacts and chronological test metrics under `models/next_multiplier/`. Details, output fields, and data limitations are in [`training/README.md`](./training/README.md).
 
-For a separate local dashboard that watches OCR results, displays an experimental next-round guess, and tracks feedback, run `.\.venv\Scripts\python.exe -m training.prediction_lab`. The dashboard does not automate gameplay or betting; see [`training/README.md`](./training/README.md) for its limits.
+For a separate local dashboard that watches OCR results, synchronizes a guess to a calibrated countdown, and tracks feedback, first run `.\.venv\Scripts\python.exe -m training.prediction_lab --calibrate-countdown`, then `.\.venv\Scripts\python.exe -m training.prediction_lab`. The dashboard does not automate gameplay or betting; see [`training/README.md`](./training/README.md) for its limits.
 
 ## Browser capture setup
 

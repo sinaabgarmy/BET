@@ -9,9 +9,13 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
+import re
 import sqlite3
 import statistics
+import sys
 import threading
+import time
 import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +31,55 @@ CALIBRATION_WINDOW = 20
 MAX_LOG_CORRECTION = 0.75
 LEARNING_RATE = 0.20
 MAX_ERROR_STEP = 0.75
+COUNTDOWN_RE = re.compile(r"^[1-5]$")
+
+
+def parse_countdown_value(raw: str) -> Optional[int]:
+    match = COUNTDOWN_RE.fullmatch(re.sub(r"\s+", "", raw or ""))
+    return int(match.group()) if match else None
+
+
+class CountdownDebouncer:
+    def __init__(self, stable_reads: int = 2, reset_after_seconds: float = 1.2) -> None:
+        self.stable_reads = stable_reads
+        self.reset_after_seconds = reset_after_seconds
+        self.active = False
+        self.candidate: Optional[int] = None
+        self.streak = 0
+        self.last_value: Optional[int] = None
+        self.last_seen = 0.0
+
+    def update(self, value: Optional[int], now: float) -> Optional[int]:
+        if value is None:
+            if self.active and now - self.last_seen >= self.reset_after_seconds:
+                self.active = False
+                self.last_value = None
+            self.candidate = None
+            self.streak = 0
+            return None
+
+        self.last_seen = now
+        if self.active:
+            if value == 5 and self.last_value is not None and self.last_value <= 3:
+                self.active = False
+                self.candidate = 5
+                self.streak = 1
+                self.last_value = 5
+                return None
+            self.last_value = value
+            return None
+
+        if value == self.candidate:
+            self.streak += 1
+        else:
+            self.candidate = value
+            self.streak = 1
+        if self.streak < self.stable_reads:
+            return None
+
+        self.active = True
+        self.last_value = value
+        return value
 
 
 @dataclass(frozen=True)
@@ -115,6 +168,13 @@ class PredictionLab:
         self.database_path = database_path or data_dir / "prediction_lab" / "feedback.sqlite3"
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._countdown_status = {
+            "enabled": False,
+            "message": "Countdown not calibrated; use manual sync or calibrate the countdown region.",
+            "value": None,
+            "last_sync_at": None,
+            "error": None,
+        }
         self._connection = sqlite3.connect(str(self.database_path), check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
@@ -192,6 +252,24 @@ class PredictionLab:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+    def set_countdown_status(
+        self,
+        message: str,
+        value: Optional[int] = None,
+        last_sync_at: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            if last_sync_at is None:
+                last_sync_at = self._countdown_status["last_sync_at"]
+            self._countdown_status = {
+                "enabled": True,
+                "message": message,
+                "value": value,
+                "last_sync_at": last_sync_at,
+                "error": error,
+            }
 
     def _metadata(self, key: str) -> Optional[str]:
         row = self._connection.execute(
@@ -406,6 +484,15 @@ class PredictionLab:
             self._create_prediction()
             self._connection.commit()
 
+    def generate_guess_now(self) -> None:
+        with self._lock:
+            self.poll_once()
+            self._connection.execute(
+                "UPDATE predictions SET status = 'superseded' WHERE status = 'pending'"
+            )
+            self._create_prediction()
+            self._connection.commit()
+
     def poll_once(self) -> None:
         with self._lock:
             rounds = read_ocr_rounds(self.ocr_path)
@@ -499,6 +586,7 @@ class PredictionLab:
                 "rejected_ocr_rows": int(rejected["count"]),
                 "predictions_awaiting_review": int(review_count["count"]),
                 "latest_clean_timestamp": history["latest_clean_timestamp"],
+                "countdown": dict(self._countdown_status),
                 "feedback": {
                     "scored_predictions": int(metrics["count"]),
                     "mean_absolute_error": (
@@ -574,7 +662,10 @@ th,td{text-align:left;padding:9px 7px;border-bottom:1px solid #26344d}th{color:#
 <h1>Crash Prediction Lab</h1>
 <p class="warning">Experimental guess only. Crash outcomes may be random; this is not betting advice.</p>
 <section class="card"><div class="muted" id="status">Connecting to OCR log…</div>
+<div id="countdown-status" class="muted"></div>
 <div class="guess" id="guess">—</div><div id="guess-note" class="muted"></div></section>
+<section class="card"><button id="sync-button" onclick="generateGuess()">Sync guess now (at countdown)</button>
+<span class="muted">Click when the next-round countdown starts to refresh the guess from all logged results.</span></section>
 <section class="card"><h2>Feedback and learning</h2>
 <div class="row"><div class="metric"><div class="muted">Scored guesses</div><strong id="scored">0</strong></div>
 <div class="metric"><div class="muted">Mean absolute error</div><strong id="mae">—</strong></div>
@@ -591,6 +682,7 @@ function cell(row,value){const td=document.createElement('td');td.textContent=va
 async function refresh(){try{
  const response=await fetch('/api/state',{cache:'no-store'});const d=await response.json();
  text('status',d.status==='ready'?'Guess ready for the next round':d.status==='waiting_for_ocr'?'Waiting for the OCR logger to write rounds_wal.csv':d.predictions_awaiting_review?`${d.predictions_awaiting_review} OCR result(s) need verification`:'Collecting at least five clean OCR rounds');
+ text('countdown-status',d.countdown.message+(d.countdown.last_sync_at?` Last countdown sync: ${d.countdown.last_sync_at}.`:'' )+(d.countdown.error?' Check the terminal for the OCR error.':''));
  text('guess',d.guess?`${d.guess.multiplier.toFixed(2)}x`:'—');
  text('guess-note',d.guess?`Median baseline ${d.guess.baseline.toFixed(2)}x; learned correction ${d.guess.log_correction>=0?'+':''}${d.guess.log_correction.toFixed(4)}; based on ${d.guess.source_rounds} clean results. Issued ${d.guess.created_at}.`:'A guess appears after enough high-confidence OCR results.');
  text('scored',d.feedback.scored_predictions);
@@ -623,8 +715,108 @@ async function confirmResult(id,value){try{
  const result=await response.json();if(!response.ok)throw new Error(result.error||'Confirmation failed');
  await refresh();
  }catch(error){text('status',`Could not confirm result: ${error.message}`)}}
+async function generateGuess(){try{
+ const response=await fetch('/api/guess',{method:'POST'});
+ const result=await response.json();if(!response.ok)throw new Error(result.error||'Sync failed');
+ await refresh();
+ }catch(error){text('status',`Could not sync guess: ${error.message}`)}}
 refresh();setInterval(refresh,1000);
 </script></body></html>"""
+
+
+def calibrate_countdown_region(path: Path) -> None:
+    import cv2
+    import mss
+    import numpy as np
+
+    with mss.MSS() as screen:
+        monitor = screen.monitors[0]
+        screenshot = np.asarray(screen.grab(monitor))
+        image = cv2.cvtColor(screenshot, cv2.COLOR_BGRA2BGR)
+    window = "Select only the visible 1-5 round countdown; ENTER confirms"
+    x, y, width, height = cv2.selectROI(window, image, showCrosshair=True, fromCenter=False)
+    cv2.destroyWindow(window)
+    if width <= 0 or height <= 0:
+        raise RuntimeError("Countdown region calibration was cancelled or empty")
+
+    region = {
+        "left": int(monitor["left"] + x),
+        "top": int(monitor["top"] + y),
+        "width": int(width),
+        "height": int(height),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(region, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+    print(f"Saved countdown OCR region to {path.resolve()}: {region}")
+
+
+class CountdownWatcher:
+    def __init__(self, lab: PredictionLab, region_path: Path) -> None:
+        import cv2
+        import easyocr
+        import mss
+        import numpy as np
+
+        payload = json.loads(region_path.read_text(encoding="utf-8"))
+        keys = ("left", "top", "width", "height")
+        if any(type(payload.get(key)) is not int for key in keys):
+            raise ValueError(f"{region_path} must contain integer left, top, width, and height")
+        if payload["width"] < 1 or payload["height"] < 1:
+            raise ValueError(f"{region_path} contains an empty countdown region")
+
+        self.lab = lab
+        self.region = {key: payload[key] for key in keys}
+        self.cv2 = cv2
+        self.mss = mss
+        self.np = np
+        self.reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+        self.debouncer = CountdownDebouncer()
+
+    def run(self, stop_event: threading.Event) -> None:
+        self.lab.set_countdown_status("Countdown OCR active; waiting for a stable digit.")
+        try:
+            capture = getattr(self.mss, "MSS", None)
+            screen = capture() if capture is not None else self.mss.mss()
+            with screen:
+                while not stop_event.is_set():
+                    screenshot = self.np.asarray(screen.grab(self.region))
+                    image = self.cv2.cvtColor(screenshot, self.cv2.COLOR_BGRA2GRAY)
+                    detections = self.reader.readtext(
+                        image,
+                        allowlist="12345",
+                        detail=1,
+                        paragraph=False,
+                    )
+                    readings: list[tuple[float, int]] = []
+                    for _, text, confidence in detections:
+                        value = parse_countdown_value(str(text))
+                        if value is not None and float(confidence) >= 0.4:
+                            readings.append((float(confidence), value))
+                    value = max(readings)[1] if readings else None
+                    trigger = self.debouncer.update(value, time.monotonic())
+                    if trigger is not None:
+                        self.lab.generate_guess_now()
+                        detected_at = dt.datetime.now().astimezone().isoformat(
+                            timespec="milliseconds"
+                        )
+                        self.lab.set_countdown_status(
+                            f"Countdown {trigger} detected; guess synced.",
+                            value=trigger,
+                            last_sync_at=detected_at,
+                        )
+                        print(f"[COUNTDOWN] Detected {trigger}; synchronized the next-round guess.")
+                    else:
+                        self.lab.set_countdown_status(
+                            f"Countdown OCR active; latest reading: {value if value is not None else 'none'}.",
+                            value=value,
+                        )
+                    stop_event.wait(0.12)
+        except Exception as exc:
+            message = f"Countdown OCR stopped: {exc}"
+            self.lab.set_countdown_status(message, error=str(exc))
+            print(message, file=sys.stderr)
 
 
 def make_handler(lab: PredictionLab):
@@ -656,6 +848,10 @@ def make_handler(lab: PredictionLab):
             self.wfile.write(body)
 
         def do_POST(self) -> None:
+            if self.path == "/api/guess":
+                lab.generate_guess_now()
+                self._send_json(200, {"state": lab.state()})
+                return
             if self.path != "/api/confirm":
                 self.send_error(404)
                 return
@@ -686,11 +882,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--poll-interval", type=float, default=0.25)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument(
+        "--calibrate-countdown",
+        action="store_true",
+        help="Select and save the screen region containing the numeric round countdown.",
+    )
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parser().parse_args(argv)
+    if args.calibrate_countdown:
+        calibrate_countdown_region(
+            args.data_dir / "prediction_lab" / "countdown_roi.json"
+        )
+        return 0
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be between 1 and 65535")
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
@@ -698,6 +904,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     lab = PredictionLab(args.data_dir)
     lab.poll_once()
+    region_path = args.data_dir / "prediction_lab" / "countdown_roi.json"
+    countdown_watcher = CountdownWatcher(lab, region_path) if region_path.is_file() else None
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(lab))
     server.daemon_threads = True
     url = f"http://127.0.0.1:{args.port}/"
@@ -711,8 +919,24 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     poller = threading.Thread(target=poll_loop, name="ocr-prediction-poller", daemon=True)
     poller.start()
+    countdown_thread = None
+    if countdown_watcher is not None:
+        countdown_thread = threading.Thread(
+            target=countdown_watcher.run,
+            args=(stop_event,),
+            name="countdown-ocr-watcher",
+            daemon=True,
+        )
+        countdown_thread.start()
     print(f"Prediction Lab: {url}")
     print(f"Watching OCR rounds: {lab.ocr_path.resolve()}")
+    if countdown_watcher is None:
+        print(
+            "Automatic countdown sync is disabled. Calibrate once with "
+            "--calibrate-countdown; the manual sync button remains available."
+        )
+    else:
+        print(f"Automatic countdown sync is enabled from {region_path.resolve()}.")
     print("Press Ctrl+C to stop; no game controls or bets are automated.")
     if not args.no_browser:
         webbrowser.open(url)
@@ -724,6 +948,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         stop_event.set()
         poller.join()
+        if countdown_thread is not None:
+            countdown_thread.join()
         server.server_close()
         lab.close()
     return 0

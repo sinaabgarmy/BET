@@ -5,6 +5,8 @@ __pycache__/
 .env
 state.json
 data/prediction_lab/
+data/bets.csv
+*.tmp.xlsx
 storage-state.json
 raw_messages.jsonl
 crash_data.csv

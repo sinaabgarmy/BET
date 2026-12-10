@@ -1,11 +1,11 @@
 {
-  "generated_at_utc": "2026-12-09T21:15:23+00:00",
+  "generated_at_utc": "2026-12-10T13:09:57+00:00",
   "goal": "Predict the next completed-round multiplier using only completed prior-round observations.",
   "target": "log1p(next_multiplier), converted back to multiplier for reported metrics and estimates.",
   "sequence_length": 14,
   "split_policy": "Chronological 70% train, 15% validation, 15% test per source; no random shuffling across time.",
   "training_config": {
-    "cnn_epochs_max": 8,
+    "cnn_epochs_max": 50,
     "cnn_early_stopping_patience": 2,
     "cnn_batch_size": 512,
     "xgboost_rounds_max": 400,
@@ -187,7 +187,7 @@
           "forecast_quality": {
             "eligible": false,
             "status": "not_eligible",
-            "source_data_age_days": 2261.72,
+            "source_data_age_days": 2262.38,
             "max_data_age_days": 7.0,
             "raw_mae_improvement_over_median": -0.01517,
             "log_mae_improvement_over_median": -0.099699,
@@ -266,7 +266,7 @@
           "forecast_quality": {
             "eligible": false,
             "status": "not_eligible",
-            "source_data_age_days": 2261.72,
+            "source_data_age_days": 2262.38,
             "max_data_age_days": 7.0,
             "raw_mae_improvement_over_median": -0.00397,
             "log_mae_improvement_over_median": -0.028476,
@@ -447,7 +447,7 @@
           "forecast_quality": {
             "eligible": false,
             "status": "not_eligible",
-            "source_data_age_days": 189.98,
+            "source_data_age_days": 190.65,
             "max_data_age_days": 7.0,
             "raw_mae_improvement_over_median": -0.017726,
             "log_mae_improvement_over_median": -0.102315,
@@ -526,7 +526,7 @@
           "forecast_quality": {
             "eligible": false,
             "status": "not_eligible",
-            "source_data_age_days": 189.98,
+            "source_data_age_days": 190.65,
             "max_data_age_days": 7.0,
             "raw_mae_improvement_over_median": -0.006009,
             "log_mae_improvement_over_median": -0.037523,
@@ -557,5 +557,5 @@
     "The small OCR logger dataset is excluded from training to avoid overfitting.",
     "Historical predictive performance does not establish that outcomes are predictable or that a model can improve betting results."
   ],
-  "elapsed_seconds": 268.83
+  "elapsed_seconds": 414.98
 }
