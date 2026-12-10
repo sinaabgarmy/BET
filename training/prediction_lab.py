@@ -26,8 +26,11 @@ from typing import Optional
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW_SIZE = 14
 MIN_HISTORY = 5
+FORECAST_HORIZONS = 4
 MIN_OCR_CONFIDENCE = 0.75
 CALIBRATION_WINDOW = 20
+INTERVAL_WINDOW = 40
+MIN_INTERVAL_SCORES = 10
 MAX_LOG_CORRECTION = 0.75
 LEARNING_RATE = 0.20
 MAX_ERROR_STEP = 0.75
@@ -209,7 +212,13 @@ class PredictionLab:
                 ocr_timestamp TEXT,
                 observed_actual REAL,
                 ocr_confidence REAL,
-                review_reason TEXT
+                review_reason TEXT,
+                horizon INTEGER NOT NULL DEFAULT 1,
+                source_round_id INTEGER,
+                ocr_row_key TEXT,
+                interval_low REAL,
+                interval_high REAL,
+                interval_sample_count INTEGER NOT NULL DEFAULT 0
             );
             """
         )
@@ -221,11 +230,43 @@ class PredictionLab:
             ("observed_actual", "REAL"),
             ("ocr_confidence", "REAL"),
             ("review_reason", "TEXT"),
+            ("horizon", "INTEGER NOT NULL DEFAULT 1"),
+            ("source_round_id", "INTEGER"),
+            ("ocr_row_key", "TEXT"),
+            ("interval_low", "REAL"),
+            ("interval_high", "REAL"),
+            ("interval_sample_count", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if column not in columns:
                 self._connection.execute(
                     f"ALTER TABLE predictions ADD COLUMN {column} {definition}"
                 )
+        if "horizon" not in columns:
+            self._connection.execute(
+                """
+                UPDATE predictions
+                SET source_round_id = (
+                    SELECT rowid FROM ocr_rounds
+                    WHERE timestamp = predictions.source_latest_timestamp
+                    ORDER BY rowid DESC LIMIT 1
+                )
+                WHERE status IN ('scored', 'scored_manual')
+                """
+            )
+            self._connection.execute(
+                "UPDATE predictions SET status = 'superseded' WHERE status = 'pending'"
+            )
+        self._connection.execute(
+            """
+            UPDATE predictions
+            SET ocr_row_key = (
+                SELECT row_key FROM ocr_rounds
+                WHERE timestamp = predictions.ocr_timestamp
+                ORDER BY rowid DESC LIMIT 1
+            )
+            WHERE ocr_row_key IS NULL AND ocr_timestamp IS NOT NULL
+            """
+        )
         self._connection.execute(
             """
             UPDATE predictions
@@ -245,6 +286,13 @@ class PredictionLab:
                     ORDER BY rowid LIMIT 1
                 )
             WHERE status = 'unverified' AND ocr_timestamp IS NOT NULL
+            """
+        )
+        self._connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_forecast_origin
+            ON predictions(source_round_id, horizon)
+            WHERE status = 'pending' AND source_round_id IS NOT NULL
             """
         )
         self._connection.commit()
@@ -284,7 +332,7 @@ class PredictionLab:
             (key, value),
         )
 
-    def _insert_round(self, result: OcrRound) -> None:
+    def _insert_round(self, result: OcrRound) -> int:
         self._connection.execute(
             """
             INSERT OR IGNORE INTO ocr_rounds
@@ -301,23 +349,27 @@ class PredictionLab:
                 result.reason,
             ),
         )
-
-    def _pending_prediction(self) -> Optional[sqlite3.Row]:
-        return self._connection.execute(
-            "SELECT * FROM predictions WHERE status = 'pending' ORDER BY id DESC LIMIT 1"
+        row = self._connection.execute(
+            "SELECT rowid FROM ocr_rounds WHERE row_key = ?", (result.key,)
         ).fetchone()
+        if row is None:
+            raise RuntimeError(f"Could not load persisted OCR row {result.key}")
+        return int(row["rowid"])
 
-    def _learn_from_error(self, signed_log_error: float, prediction_id: int) -> None:
-        previous = self._metadata("log_bias")
+    def _learn_from_error(
+        self, signed_log_error: float, prediction_id: int, horizon: int
+    ) -> None:
+        key = "log_bias" if horizon == 1 else f"log_bias_h{horizon}"
+        previous = self._metadata(key)
         if previous is None:
             rows = self._connection.execute(
                 """
                 SELECT signed_log_error FROM predictions
                 WHERE id != ? AND status IN ('scored', 'scored_manual')
-                    AND signed_log_error IS NOT NULL
+                    AND signed_log_error IS NOT NULL AND horizon = ?
                 ORDER BY id DESC LIMIT ?
                 """,
-                (prediction_id, CALIBRATION_WINDOW),
+                (prediction_id, horizon, CALIBRATION_WINDOW),
             ).fetchall()
             current = (
                 statistics.fmean(float(row["signed_log_error"]) for row in rows)
@@ -329,102 +381,229 @@ class PredictionLab:
         bounded_error = max(-MAX_ERROR_STEP, min(MAX_ERROR_STEP, signed_log_error))
         updated = current + LEARNING_RATE * bounded_error
         updated = max(-MAX_LOG_CORRECTION, min(MAX_LOG_CORRECTION, updated))
-        self._set_metadata("log_bias", format(updated, ".12g"))
+        self._set_metadata(key, format(updated, ".12g"))
 
-    def _grade_pending(self, result: OcrRound) -> None:
-        prediction = self._pending_prediction()
-        if prediction is None:
-            return
-        if not result.accepted or result.multiplier is None:
+    def _grade_forecasts(self, result: OcrRound, round_id: int) -> None:
+        forecasts = self._connection.execute(
+            """
+            SELECT * FROM predictions
+            WHERE status = 'pending' AND source_round_id + horizon = ?
+            ORDER BY horizon
+            """,
+            (round_id,),
+        ).fetchall()
+        for prediction in forecasts:
+            if not result.accepted or result.multiplier is None:
+                self._connection.execute(
+                    """
+                    UPDATE predictions SET status = 'needs_confirmation',
+                        observed_actual = ?, ocr_confidence = ?, review_reason = ?,
+                        ocr_timestamp = ?, ocr_row_key = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        result.multiplier,
+                        result.confidence,
+                        result.reason,
+                        result.timestamp,
+                        result.key,
+                        prediction["id"],
+                    ),
+                )
+                continue
+
+            actual = result.multiplier
+            estimate = float(prediction["estimate"])
+            signed_log_error = math.log(actual) - math.log(estimate)
             self._connection.execute(
                 """
-                UPDATE predictions SET status = 'needs_confirmation',
-                    observed_actual = ?, ocr_confidence = ?, review_reason = ?,
-                    ocr_timestamp = ? WHERE id = ?
+                UPDATE predictions
+                SET status = 'scored', actual = ?, absolute_error = ?,
+                    absolute_log_error = ?, signed_log_error = ?, ocr_timestamp = ?,
+                    ocr_row_key = ?
+                WHERE id = ?
                 """,
                 (
-                    result.multiplier,
-                    result.confidence,
-                    result.reason,
+                    actual,
+                    abs(actual - estimate),
+                    abs(signed_log_error),
+                    signed_log_error,
                     result.timestamp,
+                    result.key,
                     prediction["id"],
                 ),
             )
-            return
-
-        actual = result.multiplier
-        estimate = float(prediction["estimate"])
-        signed_log_error = math.log(actual) - math.log(estimate)
-        self._connection.execute(
-            """
-            UPDATE predictions
-            SET status = 'scored', actual = ?, absolute_error = ?,
-                absolute_log_error = ?, signed_log_error = ?, ocr_timestamp = ?
-            WHERE id = ?
-            """,
-            (
-                actual,
-                abs(actual - estimate),
-                abs(signed_log_error),
+            self._learn_from_error(
                 signed_log_error,
-                result.timestamp,
-                prediction["id"],
-            ),
-        )
-        self._learn_from_error(signed_log_error, int(prediction["id"]))
+                int(prediction["id"]),
+                int(prediction["horizon"]),
+            )
 
-    def _log_correction(self) -> float:
-        stored = self._metadata("log_bias")
+    def _log_correction(self, horizon: int = 1) -> float:
+        key = "log_bias" if horizon == 1 else f"log_bias_h{horizon}"
+        stored = self._metadata(key)
         if stored is not None:
             return float(stored)
         rows = self._connection.execute(
             """
             SELECT signed_log_error FROM predictions
             WHERE status IN ('scored', 'scored_manual')
-                AND signed_log_error IS NOT NULL
+                AND signed_log_error IS NOT NULL AND horizon = ?
             ORDER BY id DESC LIMIT ?
             """,
-            (CALIBRATION_WINDOW,),
+            (horizon, CALIBRATION_WINDOW),
         ).fetchall()
         if not rows:
             return 0.0
         correction = statistics.fmean(float(row["signed_log_error"]) for row in rows)
         return max(-MAX_LOG_CORRECTION, min(MAX_LOG_CORRECTION, correction))
 
-    def _create_prediction(self) -> None:
-        if self._pending_prediction() is not None:
-            return
-        history = self._connection.execute(
+    def _historical_error_interval(
+        self, estimate: float, horizon: int
+    ) -> tuple[Optional[float], Optional[float], int]:
+        rows = self._connection.execute(
             """
-            SELECT multiplier, timestamp FROM ocr_rounds
-            WHERE accepted = 1 AND multiplier IS NOT NULL
-            ORDER BY timestamp DESC, rowid DESC LIMIT ?
+            SELECT signed_log_error FROM predictions
+            WHERE status IN ('scored', 'scored_manual')
+                AND signed_log_error IS NOT NULL AND horizon = ?
+            ORDER BY id DESC LIMIT ?
             """,
-            (WINDOW_SIZE,),
+            (horizon, INTERVAL_WINDOW),
         ).fetchall()
-        if len(history) < MIN_HISTORY:
+        errors = [float(row["signed_log_error"]) for row in rows]
+        sample_count = len(errors)
+        if sample_count < MIN_INTERVAL_SCORES:
+            return None, None, sample_count
+
+        quantiles = statistics.quantiles(errors, n=10, method="inclusive")
+        center = math.log(estimate)
+        lower = max(
+            1.0,
+            math.exp(min(math.log(sys.float_info.max), center + quantiles[0])),
+        )
+        upper = math.exp(
+            min(math.log(sys.float_info.max), center + quantiles[-1])
+        )
+        return lower, max(lower, upper), sample_count
+
+    def _insert_forecast(
+        self, source_round_id: int, source_timestamp: str, values: list[float], horizon: int
+    ) -> None:
+        existing = self._connection.execute(
+            """
+            SELECT 1 FROM predictions
+            WHERE source_round_id = ? AND horizon = ?
+                AND status IN ('pending', 'needs_confirmation', 'scored', 'scored_manual')
+            LIMIT 1
+            """,
+            (source_round_id, horizon),
+        ).fetchone()
+        if existing:
             return
 
-        values = [float(row["multiplier"]) for row in history]
         baseline = float(statistics.median(values))
-        correction = self._log_correction()
+        correction = self._log_correction(horizon)
         estimate = math.exp(math.log(baseline) + correction)
+        interval_low, interval_high, interval_count = self._historical_error_interval(
+            estimate, horizon
+        )
         self._connection.execute(
             """
             INSERT INTO predictions
                 (created_at, estimate, baseline, log_correction, source_count,
-                 source_latest_timestamp, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending')
+                 source_latest_timestamp, status, horizon, source_round_id,
+                 interval_low, interval_high, interval_sample_count)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
             """,
             (
                 dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
                 estimate,
                 baseline,
                 correction,
-                len(history),
-                str(history[0]["timestamp"]),
+                len(values),
+                source_timestamp,
+                horizon,
+                source_round_id,
+                interval_low,
+                interval_high,
+                interval_count,
             ),
         )
+
+    def _create_forecast_batch(self) -> None:
+        latest = self._connection.execute(
+            "SELECT rowid, timestamp FROM ocr_rounds ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        if latest is None:
+            return
+        latest_round_id = int(latest["rowid"])
+
+        active = self._connection.execute(
+            """
+            SELECT MAX(source_round_id) AS source_round_id FROM predictions
+            WHERE source_round_id IS NOT NULL
+                AND status IN ('pending', 'needs_confirmation')
+            """
+        ).fetchone()
+        active_source_id = (
+            int(active["source_round_id"])
+            if active is not None and active["source_round_id"] is not None
+            else None
+        )
+        if (
+            active_source_id is not None
+            and active_source_id + FORECAST_HORIZONS > latest_round_id
+        ):
+            source = self._connection.execute(
+                "SELECT timestamp FROM ocr_rounds WHERE rowid = ?", (active_source_id,)
+            ).fetchone()
+            if source is not None:
+                history = self._connection.execute(
+                    """
+                    SELECT multiplier FROM ocr_rounds
+                    WHERE rowid <= ? AND accepted = 1 AND multiplier IS NOT NULL
+                    ORDER BY rowid DESC LIMIT ?
+                    """,
+                    (active_source_id, WINDOW_SIZE),
+                ).fetchall()
+                values = [float(row["multiplier"]) for row in history]
+                if len(values) >= MIN_HISTORY:
+                    for horizon in range(1, FORECAST_HORIZONS + 1):
+                        self._insert_forecast(
+                            active_source_id,
+                            str(source["timestamp"]),
+                            values,
+                            horizon,
+                        )
+            return
+
+        self._connection.execute(
+            """
+            UPDATE predictions SET status = 'missed'
+            WHERE status = 'pending' AND source_round_id IS NOT NULL
+                AND source_round_id + horizon <= ?
+            """,
+            (latest_round_id,),
+        )
+        history = self._connection.execute(
+            """
+            SELECT multiplier FROM ocr_rounds
+            WHERE rowid <= ? AND accepted = 1 AND multiplier IS NOT NULL
+            ORDER BY rowid DESC LIMIT ?
+            """,
+            (latest_round_id, WINDOW_SIZE),
+        ).fetchall()
+        values = [float(row["multiplier"]) for row in history]
+        if len(values) < MIN_HISTORY:
+            return
+
+        for horizon in range(1, FORECAST_HORIZONS + 1):
+            self._insert_forecast(
+                latest_round_id,
+                str(latest["timestamp"]),
+                values,
+                horizon,
+            )
 
     def confirm_prediction(self, prediction_id: int, actual: float) -> None:
         if not math.isfinite(actual) or actual < 1:
@@ -441,34 +620,36 @@ class PredictionLab:
             timestamp = prediction["ocr_timestamp"]
             if not timestamp:
                 raise ValueError("This prediction has no associated OCR result to confirm")
+            row_key = prediction["ocr_row_key"]
+            if row_key:
+                updated_round = self._connection.execute(
+                    """
+                    UPDATE ocr_rounds
+                    SET multiplier = ?, confidence = 1.0, accepted = 1, reason = ''
+                    WHERE row_key = ?
+                    """,
+                    (actual, row_key),
+                )
+            else:
+                updated_round = self._connection.execute(
+                    """
+                    UPDATE ocr_rounds
+                    SET multiplier = ?, confidence = 1.0, accepted = 1, reason = ''
+                    WHERE timestamp = ?
+                    """,
+                    (actual, timestamp),
+                )
+            if updated_round.rowcount == 0:
+                raise ValueError("The associated OCR row could not be found")
 
             estimate = float(prediction["estimate"])
             signed_log_error = math.log(actual) - math.log(estimate)
-            source_round = self._connection.execute(
-                """
-                SELECT round_number FROM ocr_rounds
-                WHERE timestamp = ? ORDER BY rowid LIMIT 1
-                """,
-                (timestamp,),
-            ).fetchone()
-            self._connection.execute(
-                """
-                INSERT OR IGNORE INTO ocr_rounds
-                    (row_key, timestamp, round_number, multiplier, confidence, accepted, reason)
-                VALUES (?, ?, ?, ?, 1.0, 1, '')
-                """,
-                (
-                    f"manual-confirm:{prediction_id}",
-                    timestamp,
-                    str(source_round["round_number"]) if source_round else "",
-                    actual,
-                ),
-            )
             self._connection.execute(
                 """
                 UPDATE predictions
                 SET status = 'scored_manual', actual = ?, observed_actual = ?,
-                    absolute_error = ?, absolute_log_error = ?, signed_log_error = ?
+                    absolute_error = ?, absolute_log_error = ?, signed_log_error = ?,
+                    ocr_confidence = 1.0, review_reason = ''
                 WHERE id = ?
                 """,
                 (
@@ -480,17 +661,16 @@ class PredictionLab:
                     prediction_id,
                 ),
             )
-            self._learn_from_error(signed_log_error, prediction_id)
-            self._create_prediction()
+            self._learn_from_error(
+                signed_log_error, prediction_id, int(prediction["horizon"])
+            )
+            self._create_forecast_batch()
             self._connection.commit()
 
     def generate_guess_now(self) -> None:
         with self._lock:
             self.poll_once()
-            self._connection.execute(
-                "UPDATE predictions SET status = 'superseded' WHERE status = 'pending'"
-            )
-            self._create_prediction()
+            self._create_forecast_batch()
             self._connection.commit()
 
     def poll_once(self) -> None:
@@ -506,36 +686,65 @@ class PredictionLab:
                     self._insert_round(result)
                 self._set_metadata("last_seen_key", rounds[-1].key)
             elif last_seen not in keys:
-                pending = self._pending_prediction()
-                if pending is not None:
-                    self._connection.execute(
-                        "UPDATE predictions SET status = 'cancelled' WHERE id = ?",
-                        (pending["id"],),
-                    )
+                self._connection.execute(
+                    """
+                    UPDATE predictions SET status = 'cancelled'
+                    WHERE status IN ('pending', 'needs_confirmation')
+                        AND source_round_id IS NOT NULL
+                    """
+                )
                 for result in rounds:
                     self._insert_round(result)
                 self._set_metadata("last_seen_key", rounds[-1].key)
             else:
                 new_results = rounds[keys.index(last_seen) + 1 :]
                 for result in new_results:
-                    self._grade_pending(result)
-                    self._insert_round(result)
+                    round_id = self._insert_round(result)
+                    self._grade_forecasts(result, round_id)
                     self._set_metadata("last_seen_key", result.key)
 
-            self._create_prediction()
+            self._create_forecast_batch()
             self._connection.commit()
 
     def state(self) -> dict[str, object]:
         with self._lock:
-            prediction = self._pending_prediction()
             recent = self._connection.execute(
                 """
-                SELECT id, created_at, estimate, actual, observed_actual,
+                SELECT id, created_at, estimate, baseline, log_correction,
+                       source_count, source_latest_timestamp, actual, observed_actual,
                        absolute_error, absolute_log_error, status, ocr_timestamp,
-                       ocr_confidence, review_reason
+                       ocr_confidence, review_reason, horizon, interval_low,
+                       interval_high, interval_sample_count
                 FROM predictions ORDER BY id DESC LIMIT 20
                 """
             ).fetchall()
+            latest_batch = self._connection.execute(
+                """
+                SELECT MAX(source_round_id) AS source_round_id
+                FROM predictions WHERE source_round_id IS NOT NULL
+                """
+            ).fetchone()
+            source_round_id = (
+                int(latest_batch["source_round_id"])
+                if latest_batch is not None and latest_batch["source_round_id"] is not None
+                else None
+            )
+            forecasts = (
+                self._connection.execute(
+                    """
+                    SELECT id, created_at, estimate, baseline, log_correction,
+                           source_count, source_latest_timestamp, status, actual,
+                           observed_actual, absolute_error, absolute_log_error,
+                           ocr_timestamp, ocr_confidence, review_reason, horizon,
+                           interval_low, interval_high, interval_sample_count
+                    FROM predictions WHERE source_round_id = ?
+                    ORDER BY horizon
+                    """,
+                    (source_round_id,),
+                ).fetchall()
+                if source_round_id is not None
+                else []
+            )
             metrics = self._connection.execute(
                 """
                 SELECT COUNT(*) AS count, AVG(absolute_error) AS mae,
@@ -559,26 +768,98 @@ class PredictionLab:
             rejected = self._connection.execute(
                 "SELECT COUNT(*) AS count FROM ocr_rounds WHERE accepted = 0"
             ).fetchone()
+            scored_by_horizon = {
+                int(row["horizon"]): int(row["count"])
+                for row in self._connection.execute(
+                    """
+                    SELECT horizon, COUNT(*) AS count FROM predictions
+                    WHERE status IN ('scored', 'scored_manual')
+                    GROUP BY horizon
+                    """
+                )
+            }
 
-            current_guess = None
-            if prediction is not None:
-                current_guess = {
-                    "multiplier": round(float(prediction["estimate"]), 3),
-                    "baseline": round(float(prediction["baseline"]), 3),
-                    "log_correction": round(float(prediction["log_correction"]), 4),
-                    "created_at": prediction["created_at"],
-                    "source_rounds": int(prediction["source_count"]),
-                    "source_latest_timestamp": prediction["source_latest_timestamp"],
+            def serialize_prediction(row: sqlite3.Row) -> dict[str, object]:
+                return {
+                    "id": int(row["id"]),
+                    "created_at": row["created_at"],
+                    "estimate": round(float(row["estimate"]), 3),
+                    "baseline": round(float(row["baseline"]), 3),
+                    "log_correction": round(float(row["log_correction"]), 4),
+                    "source_count": int(row["source_count"]),
+                    "source_latest_timestamp": row["source_latest_timestamp"],
+                    "horizon": int(row["horizon"]),
+                    "interval_low": (
+                        round(float(row["interval_low"]), 3)
+                        if row["interval_low"] is not None
+                        else None
+                    ),
+                    "interval_high": (
+                        round(float(row["interval_high"]), 3)
+                        if row["interval_high"] is not None
+                        else None
+                    ),
+                    "interval_sample_count": int(row["interval_sample_count"]),
+                    "actual": (
+                        round(float(row["actual"]), 3)
+                        if row["actual"] is not None
+                        else None
+                    ),
+                    "observed_actual": (
+                        round(float(row["observed_actual"]), 3)
+                        if row["observed_actual"] is not None
+                        else None
+                    ),
+                    "ocr_confidence": (
+                        round(float(row["ocr_confidence"]), 3)
+                        if row["ocr_confidence"] is not None
+                        else None
+                    ),
+                    "review_reason": row["review_reason"],
+                    "absolute_error": (
+                        round(float(row["absolute_error"]), 3)
+                        if row["absolute_error"] is not None
+                        else None
+                    ),
+                    "absolute_log_error": (
+                        round(float(row["absolute_log_error"]), 4)
+                        if row["absolute_log_error"] is not None
+                        else None
+                    ),
+                    "status": row["status"],
+                    "ocr_timestamp": row["ocr_timestamp"],
                 }
+
+            forecast_data = [serialize_prediction(row) for row in forecasts]
+            primary_forecast = next(
+                (item for item in forecast_data if item["horizon"] == 1), None
+            )
+            current_guess = (
+                {
+                    "multiplier": primary_forecast["estimate"],
+                    "baseline": primary_forecast["baseline"],
+                    "log_correction": primary_forecast["log_correction"],
+                    "created_at": primary_forecast["created_at"],
+                    "source_rounds": primary_forecast["source_count"],
+                    "source_latest_timestamp": primary_forecast["source_latest_timestamp"],
+                }
+                if primary_forecast is not None
+                else None
+            )
 
             return {
                 "status": (
                     "ready"
-                    if current_guess is not None
+                    if any(item["status"] == "pending" for item in forecast_data)
                     else ("waiting_for_ocr" if self._metadata("last_seen_key") is None
                           else "collecting_clean_rounds")
                 ),
                 "guess": current_guess,
+                "forecasts": forecast_data,
+                "database_path": str(self.database_path.resolve()),
+                "forecast_horizons": FORECAST_HORIZONS,
+                "interval_min_scores": MIN_INTERVAL_SCORES,
+                "interval_coverage": 0.8,
                 "clean_round_count": int(
                     history["count"] - rejected["count"]
                 ),
@@ -598,51 +879,25 @@ class PredictionLab:
                         else None
                     ),
                     "recent_log_bias_correction": round(self._log_correction(), 4),
+                    "scored_by_horizon": [
+                        {
+                            "horizon": horizon,
+                            "count": scored_by_horizon.get(horizon, 0),
+                        }
+                        for horizon in range(1, FORECAST_HORIZONS + 1)
+                    ],
                 },
                 "method": (
-                    "Median of up to 14 recent OCR-verified multipliers, with an online "
-                    "log-error correction updated after every verified or manually confirmed result."
+                    "Four consecutive round-ahead estimates use the median of up to 14 "
+                    "verified results and a separate online log-error correction per horizon. "
+                    "Historical 80% error ranges appear after at least "
+                    f"{MIN_INTERVAL_SCORES} scored forecasts at that horizon."
                 ),
                 "historical_models": (
                     "CNN-BiLSTM and XGBoost are not used: their latest chronological "
                     "evaluations failed the quality/freshness gate."
                 ),
-                "recent_predictions": [
-                    {
-                        "id": int(row["id"]),
-                        "created_at": row["created_at"],
-                        "estimate": round(float(row["estimate"]), 3),
-                        "actual": (
-                            round(float(row["actual"]), 3)
-                            if row["actual"] is not None
-                            else None
-                        ),
-                        "observed_actual": (
-                            round(float(row["observed_actual"]), 3)
-                            if row["observed_actual"] is not None
-                            else None
-                        ),
-                        "ocr_confidence": (
-                            round(float(row["ocr_confidence"]), 3)
-                            if row["ocr_confidence"] is not None
-                            else None
-                        ),
-                        "review_reason": row["review_reason"],
-                        "absolute_error": (
-                            round(float(row["absolute_error"]), 3)
-                            if row["absolute_error"] is not None
-                            else None
-                        ),
-                        "absolute_log_error": (
-                            round(float(row["absolute_log_error"]), 4)
-                            if row["absolute_log_error"] is not None
-                            else None
-                        ),
-                        "status": row["status"],
-                        "ocr_timestamp": row["ocr_timestamp"],
-                    }
-                    for row in recent
-                ],
+                "recent_predictions": [serialize_prediction(row) for row in recent],
             }
 
 
@@ -657,23 +912,28 @@ main{max-width:980px;margin:36px auto;padding:0 20px}
 .muted{color:#9aa8bd}.warning{color:#fbbf24}.guess{font-size:clamp(48px,10vw,88px);font-weight:750;color:#67e8f9}
 .row{display:flex;gap:24px;flex-wrap:wrap}.metric{min-width:145px}table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:9px 7px;border-bottom:1px solid #26344d}th{color:#9aa8bd}
+.table-wrap{overflow-x:auto}.table-wrap table{min-width:760px}
 </style></head>
 <body><main>
 <h1>Crash Prediction Lab</h1>
-<p class="warning">Experimental guess only. Crash outcomes may be random; this is not betting advice.</p>
+<p class="warning">Experimental estimates only. Crash outcomes may be random; these are not guaranteed and are not betting advice.</p>
 <section class="card"><div class="muted" id="status">Connecting to OCR log…</div>
 <div id="countdown-status" class="muted"></div>
-<div class="guess" id="guess">—</div><div id="guess-note" class="muted"></div></section>
-<section class="card"><button id="sync-button" onclick="generateGuess()">Sync guess now (at countdown)</button>
-<span class="muted">Click when the next-round countdown starts to refresh the guess from all logged results.</span></section>
+<h2>Next four round estimates</h2>
+<p id="guess-note" class="muted"></p><div class="table-wrap"><table><thead><tr>
+<th>Round ahead</th><th>Estimate</th><th>Historical 80% error range</th><th>Scored errors</th><th>Status</th>
+</tr></thead><tbody id="forecasts"></tbody></table></div>
+<p id="storage" class="muted"></p></section>
+<section class="card"><button id="sync-button" onclick="generateGuess()">Sync latest OCR results</button>
+<span class="muted">Sync checks for new rounds. It will not replace an active four-round forecast batch.</span></section>
 <section class="card"><h2>Feedback and learning</h2>
-<div class="row"><div class="metric"><div class="muted">Scored guesses</div><strong id="scored">0</strong></div>
+<div class="row"><div class="metric"><div class="muted">Scored forecasts</div><strong id="scored">0</strong></div>
 <div class="metric"><div class="muted">Mean absolute error</div><strong id="mae">—</strong></div>
 <div class="metric"><div class="muted">Mean log error</div><strong id="log-mae">—</strong></div>
-<div class="metric"><div class="muted">Recent log correction</div><strong id="bias">0</strong></div></div>
+<div class="metric"><div class="muted">Round-ahead score counts</div><strong id="horizon-counts">—</strong></div></div>
 <p id="method" class="muted"></p><p id="models" class="muted"></p></section>
 <section class="card"><h2>Recent guesses</h2><table><thead><tr>
-<th>Time</th><th>Guess</th><th>OCR result</th><th>Absolute error</th><th>Status</th><th>Verify OCR</th>
+<th>Time</th><th>Horizon</th><th>Guess</th><th>Historical 80% error range</th><th>OCR result</th><th>Absolute error</th><th>Status</th><th>Verify OCR</th>
 </tr></thead><tbody id="history"></tbody></table></section>
 <p class="muted" id="ocr-count"></p>
 </main><script>
@@ -683,17 +943,23 @@ async function refresh(){try{
  const response=await fetch('/api/state',{cache:'no-store'});const d=await response.json();
  text('status',d.status==='ready'?'Guess ready for the next round':d.status==='waiting_for_ocr'?'Waiting for the OCR logger to write rounds_wal.csv':d.predictions_awaiting_review?`${d.predictions_awaiting_review} OCR result(s) need verification`:'Collecting at least five clean OCR rounds');
  text('countdown-status',d.countdown.message+(d.countdown.last_sync_at?` Last countdown sync: ${d.countdown.last_sync_at}.`:'' )+(d.countdown.error?' Check the terminal for the OCR error.':''));
- text('guess',d.guess?`${d.guess.multiplier.toFixed(2)}x`:'—');
- text('guess-note',d.guess?`Median baseline ${d.guess.baseline.toFixed(2)}x; learned correction ${d.guess.log_correction>=0?'+':''}${d.guess.log_correction.toFixed(4)}; based on ${d.guess.source_rounds} clean results. Issued ${d.guess.created_at}.`:'A guess appears after enough high-confidence OCR results.');
+ text('guess-note',d.forecasts.length?`${d.method} Forecasts are issued together from ${d.forecasts[0].source_count} clean results. The 80% ranges are empirical error ranges, not guarantees.`:'Four estimates appear after at least five high-confidence OCR results.');
+ text('storage',`Feedback and every scored error are saved locally in ${d.database_path}`);
+ const forecastBody=document.getElementById('forecasts');forecastBody.replaceChildren();
+ for(const item of d.forecasts){const row=document.createElement('tr');
+  cell(row,`Round +${item.horizon}`);cell(row,`${item.estimate.toFixed(2)}x`);
+  cell(row,item.interval_low===null?`Not enough history (${item.interval_sample_count}/${d.interval_min_scores})`:`${item.interval_low.toFixed(2)}x–${item.interval_high.toFixed(2)}x`);
+  cell(row,`${item.interval_sample_count}`);cell(row,item.status);forecastBody.appendChild(row)}
  text('scored',d.feedback.scored_predictions);
  text('mae',d.feedback.mean_absolute_error===null?'—':`${d.feedback.mean_absolute_error.toFixed(2)}x`);
  text('log-mae',d.feedback.mean_absolute_log_error===null?'—':d.feedback.mean_absolute_log_error.toFixed(4));
- text('bias',d.feedback.recent_log_bias_correction.toFixed(4));
+ text('horizon-counts',d.feedback.scored_by_horizon.map(x=>`+${x.horizon}: ${x.count}`).join(' · '));
  text('method',d.method);text('models',d.historical_models);
  text('ocr-count',`OCR rows: ${d.ocr_rows_seen}; clean: ${d.clean_round_count}; rejected: ${d.rejected_ocr_rows}.`);
  const body=document.getElementById('history');body.replaceChildren();
  for(const item of d.recent_predictions){const row=document.createElement('tr');
-  cell(row,item.created_at);cell(row,`${item.estimate.toFixed(2)}x`);
+  cell(row,item.created_at);cell(row,`+${item.horizon}`);cell(row,`${item.estimate.toFixed(2)}x`);
+  cell(row,item.interval_low===null?'—':`${item.interval_low.toFixed(2)}x–${item.interval_high.toFixed(2)}x`);
   cell(row,item.actual===null?(item.observed_actual===null?'—':`${item.observed_actual.toFixed(2)}x (OCR)`):`${item.actual.toFixed(2)}x`);
   cell(row,item.absolute_error===null?'—':`${item.absolute_error.toFixed(2)}x`);
   cell(row,item.status);

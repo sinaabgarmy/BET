@@ -1,12 +1,12 @@
 {
-  "generated_at": "2026-12-09T17:39:58",
+  "generated_at": "2026-12-10T10:02:43",
   "source_excel": "E:\\My Vault\\Wallet\\Wallet_Helper_Recovery\\CodeBase\\Crash\\data\\crash_logger.xlsx",
-  "cleaned_tabular_rows": 91,
+  "cleaned_tabular_rows": 110,
   "dropped_invalid_or_duplicate_rounds": 0,
   "xgboost_xlsx": "xgboost_dataset.xlsx",
   "xgboost_csv": "xgboost_dataset.csv",
   "xgboost_num_features": 130,
-  "xgboost_scale_pos_weight": 0.9091,
+  "xgboost_scale_pos_weight": 0.925,
   "cnn_bilstm_xlsx": "cnn_bilstm_dataset.xlsx",
   "cnn_bilstm_seq_len": 14,
   "cnn_bilstm_active_features": 127,
@@ -17,25 +17,25 @@
   ],
   "cnn_bilstm_shapes": {
     "train": [
-      50,
+      64,
       14,
       127
     ],
     "val": [
-      13,
+      16,
       14,
       127
     ],
     "test": [
-      15,
+      17,
       14,
       127
     ]
   },
   "class_weights_4tier": {
-    "0": 0.525,
+    "0": 0.5203,
     "1": 0.875,
-    "2": 1.4318,
-    "3": 3.9375
+    "2": 1.4808,
+    "3": 3.85
   }
 }
