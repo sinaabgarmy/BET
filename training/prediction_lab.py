@@ -20,13 +20,16 @@ import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from training.ocr_dataset_model import CrashLoggerForecaster
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW_SIZE = 14
 MIN_HISTORY = 5
-FORECAST_HORIZONS = 4
+FORECAST_HORIZONS = 1
 MIN_OCR_CONFIDENCE = 0.75
 CALIBRATION_WINDOW = 20
 INTERVAL_WINDOW = 40
@@ -165,10 +168,16 @@ def read_ocr_rounds(path: Path) -> list[OcrRound]:
 class PredictionLab:
     """Poll the OCR WAL, grade one pending guess, and keep a small online calibration."""
 
-    def __init__(self, data_dir: Path, database_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        database_path: Optional[Path] = None,
+        forecaster: Optional["CrashLoggerForecaster"] = None,
+    ) -> None:
         self.data_dir = data_dir
         self.ocr_path = data_dir / "rounds_wal.csv"
         self.database_path = database_path or data_dir / "prediction_lab" / "feedback.sqlite3"
+        self.forecaster = forecaster
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._countdown_status = {
@@ -218,7 +227,10 @@ class PredictionLab:
                 ocr_row_key TEXT,
                 interval_low REAL,
                 interval_high REAL,
-                interval_sample_count INTEGER NOT NULL DEFAULT 0
+                interval_sample_count INTEGER NOT NULL DEFAULT 0,
+                absolute_percentage_error REAL,
+                model_name TEXT,
+                model_id TEXT
             );
             """
         )
@@ -236,6 +248,9 @@ class PredictionLab:
             ("interval_low", "REAL"),
             ("interval_high", "REAL"),
             ("interval_sample_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("absolute_percentage_error", "REAL"),
+            ("model_name", "TEXT"),
+            ("model_id", "TEXT"),
         ):
             if column not in columns:
                 self._connection.execute(
@@ -256,6 +271,20 @@ class PredictionLab:
             self._connection.execute(
                 "UPDATE predictions SET status = 'superseded' WHERE status = 'pending'"
             )
+        self._connection.execute(
+            """
+            UPDATE predictions
+            SET absolute_percentage_error = 100.0 * absolute_error / actual
+            WHERE absolute_percentage_error IS NULL
+                AND absolute_error IS NOT NULL AND actual > 0
+            """
+        )
+        self._connection.execute(
+            """
+            UPDATE predictions SET status = 'superseded'
+            WHERE horizon > 1 AND status IN ('pending', 'needs_confirmation', 'unverified')
+            """
+        )
         self._connection.execute(
             """
             UPDATE predictions
@@ -356,10 +385,20 @@ class PredictionLab:
             raise RuntimeError(f"Could not load persisted OCR row {result.key}")
         return int(row["rowid"])
 
+    @staticmethod
+    def _calibration_key(model_id: Optional[str], horizon: int) -> str:
+        if model_id and model_id != "median_online":
+            return f"log_bias_{model_id}"
+        return "log_bias" if horizon == 1 else f"log_bias_h{horizon}"
+
     def _learn_from_error(
-        self, signed_log_error: float, prediction_id: int, horizon: int
+        self,
+        signed_log_error: float,
+        prediction_id: int,
+        horizon: int,
+        model_id: Optional[str],
     ) -> None:
-        key = "log_bias" if horizon == 1 else f"log_bias_h{horizon}"
+        key = self._calibration_key(model_id, horizon)
         previous = self._metadata(key)
         if previous is None:
             rows = self._connection.execute(
@@ -367,9 +406,16 @@ class PredictionLab:
                 SELECT signed_log_error FROM predictions
                 WHERE id != ? AND status IN ('scored', 'scored_manual')
                     AND signed_log_error IS NOT NULL AND horizon = ?
+                    AND (model_id = ? OR (? = 'median_online' AND model_id IS NULL))
                 ORDER BY id DESC LIMIT ?
                 """,
-                (prediction_id, horizon, CALIBRATION_WINDOW),
+                (
+                    prediction_id,
+                    horizon,
+                    model_id or "median_online",
+                    model_id or "median_online",
+                    CALIBRATION_WINDOW,
+                ),
             ).fetchall()
             current = (
                 statistics.fmean(float(row["signed_log_error"]) for row in rows)
@@ -387,7 +433,7 @@ class PredictionLab:
         forecasts = self._connection.execute(
             """
             SELECT * FROM predictions
-            WHERE status = 'pending' AND source_round_id + horizon = ?
+            WHERE status = 'pending' AND horizon = 1 AND source_round_id + horizon = ?
             ORDER BY horizon
             """,
             (round_id,),
@@ -415,17 +461,20 @@ class PredictionLab:
             actual = result.multiplier
             estimate = float(prediction["estimate"])
             signed_log_error = math.log(actual) - math.log(estimate)
+            absolute_error = abs(actual - estimate)
             self._connection.execute(
                 """
                 UPDATE predictions
                 SET status = 'scored', actual = ?, absolute_error = ?,
+                    absolute_percentage_error = ?,
                     absolute_log_error = ?, signed_log_error = ?, ocr_timestamp = ?,
                     ocr_row_key = ?
                 WHERE id = ?
                 """,
                 (
                     actual,
-                    abs(actual - estimate),
+                    absolute_error,
+                    100.0 * absolute_error / actual,
                     abs(signed_log_error),
                     signed_log_error,
                     result.timestamp,
@@ -437,10 +486,11 @@ class PredictionLab:
                 signed_log_error,
                 int(prediction["id"]),
                 int(prediction["horizon"]),
+                str(prediction["model_id"] or "median_online"),
             )
 
-    def _log_correction(self, horizon: int = 1) -> float:
-        key = "log_bias" if horizon == 1 else f"log_bias_h{horizon}"
+    def _log_correction(self, horizon: int = 1, model_id: Optional[str] = None) -> float:
+        key = self._calibration_key(model_id, horizon)
         stored = self._metadata(key)
         if stored is not None:
             return float(stored)
@@ -449,9 +499,15 @@ class PredictionLab:
             SELECT signed_log_error FROM predictions
             WHERE status IN ('scored', 'scored_manual')
                 AND signed_log_error IS NOT NULL AND horizon = ?
+                AND (model_id = ? OR (? = 'median_online' AND model_id IS NULL))
             ORDER BY id DESC LIMIT ?
             """,
-            (horizon, CALIBRATION_WINDOW),
+            (
+                horizon,
+                model_id or "median_online",
+                model_id or "median_online",
+                CALIBRATION_WINDOW,
+            ),
         ).fetchall()
         if not rows:
             return 0.0
@@ -501,8 +557,17 @@ class PredictionLab:
         if existing:
             return
 
-        baseline = float(statistics.median(values))
-        correction = self._log_correction(horizon)
+        history_median = float(statistics.median(values))
+        model_id = self.forecaster.model_id if self.forecaster is not None else "median_online"
+        model_name = (
+            self.forecaster.selected_model if self.forecaster is not None else "online_median"
+        )
+        baseline = (
+            self.forecaster.predict_next(self.data_dir / "crash_logger.xlsx")
+            if self.forecaster is not None
+            else history_median
+        )
+        correction = self._log_correction(horizon, model_id)
         estimate = math.exp(math.log(baseline) + correction)
         interval_low, interval_high, interval_count = self._historical_error_interval(
             estimate, horizon
@@ -512,8 +577,9 @@ class PredictionLab:
             INSERT INTO predictions
                 (created_at, estimate, baseline, log_correction, source_count,
                  source_latest_timestamp, status, horizon, source_round_id,
-                 interval_low, interval_high, interval_sample_count)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                 interval_low, interval_high, interval_sample_count,
+                 model_name, model_id)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
@@ -527,6 +593,8 @@ class PredictionLab:
                 interval_low,
                 interval_high,
                 interval_count,
+                model_name,
+                model_id,
             ),
         )
 
@@ -542,6 +610,7 @@ class PredictionLab:
             """
             SELECT MAX(source_round_id) AS source_round_id FROM predictions
             WHERE source_round_id IS NOT NULL
+                AND horizon = 1
                 AND status IN ('pending', 'needs_confirmation')
             """
         ).fetchone()
@@ -581,6 +650,7 @@ class PredictionLab:
             """
             UPDATE predictions SET status = 'missed'
             WHERE status = 'pending' AND source_round_id IS NOT NULL
+                AND horizon = 1
                 AND source_round_id + horizon <= ?
             """,
             (latest_round_id,),
@@ -648,7 +718,8 @@ class PredictionLab:
                 """
                 UPDATE predictions
                 SET status = 'scored_manual', actual = ?, observed_actual = ?,
-                    absolute_error = ?, absolute_log_error = ?, signed_log_error = ?,
+                    absolute_error = ?, absolute_percentage_error = ?,
+                    absolute_log_error = ?, signed_log_error = ?,
                     ocr_confidence = 1.0, review_reason = ''
                 WHERE id = ?
                 """,
@@ -656,13 +727,17 @@ class PredictionLab:
                     actual,
                     actual,
                     abs(actual - estimate),
+                    100.0 * abs(actual - estimate) / actual,
                     abs(signed_log_error),
                     signed_log_error,
                     prediction_id,
                 ),
             )
             self._learn_from_error(
-                signed_log_error, prediction_id, int(prediction["horizon"])
+                signed_log_error,
+                prediction_id,
+                int(prediction["horizon"]),
+                str(prediction["model_id"] or "median_online"),
             )
             self._create_forecast_batch()
             self._connection.commit()
@@ -712,16 +787,17 @@ class PredictionLab:
                 """
                 SELECT id, created_at, estimate, baseline, log_correction,
                        source_count, source_latest_timestamp, actual, observed_actual,
-                       absolute_error, absolute_log_error, status, ocr_timestamp,
+                       absolute_error, absolute_percentage_error, absolute_log_error,
+                       status, ocr_timestamp,
                        ocr_confidence, review_reason, horizon, interval_low,
-                       interval_high, interval_sample_count
-                FROM predictions ORDER BY id DESC LIMIT 20
+                       interval_high, interval_sample_count, model_name, model_id
+                FROM predictions WHERE horizon = 1 ORDER BY id DESC LIMIT 20
                 """
             ).fetchall()
             latest_batch = self._connection.execute(
                 """
                 SELECT MAX(source_round_id) AS source_round_id
-                FROM predictions WHERE source_round_id IS NOT NULL
+                FROM predictions WHERE source_round_id IS NOT NULL AND horizon = 1
                 """
             ).fetchone()
             source_round_id = (
@@ -734,10 +810,12 @@ class PredictionLab:
                     """
                     SELECT id, created_at, estimate, baseline, log_correction,
                            source_count, source_latest_timestamp, status, actual,
-                           observed_actual, absolute_error, absolute_log_error,
+                           observed_actual, absolute_error, absolute_percentage_error,
+                           absolute_log_error,
                            ocr_timestamp, ocr_confidence, review_reason, horizon,
-                           interval_low, interval_high, interval_sample_count
-                    FROM predictions WHERE source_round_id = ?
+                           interval_low, interval_high, interval_sample_count,
+                           model_name, model_id
+                    FROM predictions WHERE source_round_id = ? AND horizon = 1
                     ORDER BY horizon
                     """,
                     (source_round_id,),
@@ -748,14 +826,16 @@ class PredictionLab:
             metrics = self._connection.execute(
                 """
                 SELECT COUNT(*) AS count, AVG(absolute_error) AS mae,
+                       AVG(absolute_percentage_error) AS mape,
                        AVG(absolute_log_error) AS log_mae
                 FROM predictions WHERE status IN ('scored', 'scored_manual')
+                    AND horizon = 1
                 """
             ).fetchone()
             review_count = self._connection.execute(
                 """
                 SELECT COUNT(*) AS count FROM predictions
-                WHERE status IN ('needs_confirmation', 'unverified')
+                    WHERE status IN ('needs_confirmation', 'unverified') AND horizon = 1
                 """
             ).fetchone()
             history = self._connection.execute(
@@ -768,17 +848,6 @@ class PredictionLab:
             rejected = self._connection.execute(
                 "SELECT COUNT(*) AS count FROM ocr_rounds WHERE accepted = 0"
             ).fetchone()
-            scored_by_horizon = {
-                int(row["horizon"]): int(row["count"])
-                for row in self._connection.execute(
-                    """
-                    SELECT horizon, COUNT(*) AS count FROM predictions
-                    WHERE status IN ('scored', 'scored_manual')
-                    GROUP BY horizon
-                    """
-                )
-            }
-
             def serialize_prediction(row: sqlite3.Row) -> dict[str, object]:
                 return {
                     "id": int(row["id"]),
@@ -821,6 +890,11 @@ class PredictionLab:
                         if row["absolute_error"] is not None
                         else None
                     ),
+                    "absolute_percentage_error": (
+                        round(float(row["absolute_percentage_error"]), 2)
+                        if row["absolute_percentage_error"] is not None
+                        else None
+                    ),
                     "absolute_log_error": (
                         round(float(row["absolute_log_error"]), 4)
                         if row["absolute_log_error"] is not None
@@ -828,6 +902,8 @@ class PredictionLab:
                     ),
                     "status": row["status"],
                     "ocr_timestamp": row["ocr_timestamp"],
+                    "model_name": row["model_name"],
+                    "model_id": row["model_id"],
                 }
 
             forecast_data = [serialize_prediction(row) for row in forecasts]
@@ -857,6 +933,18 @@ class PredictionLab:
                 "guess": current_guess,
                 "forecasts": forecast_data,
                 "database_path": str(self.database_path.resolve()),
+                "training_report_path": (
+                    str(
+                        (
+                            self.data_dir
+                            / "prediction_lab"
+                            / "models"
+                            / "training_report.json"
+                        ).resolve()
+                    )
+                    if self.forecaster is not None
+                    else None
+                ),
                 "forecast_horizons": FORECAST_HORIZONS,
                 "interval_min_scores": MIN_INTERVAL_SCORES,
                 "interval_coverage": 0.8,
@@ -873,30 +961,38 @@ class PredictionLab:
                     "mean_absolute_error": (
                         round(float(metrics["mae"]), 3) if metrics["mae"] is not None else None
                     ),
+                    "mean_absolute_percentage_error": (
+                        round(float(metrics["mape"]), 2)
+                        if metrics["mape"] is not None
+                        else None
+                    ),
                     "mean_absolute_log_error": (
                         round(float(metrics["log_mae"]), 4)
                         if metrics["log_mae"] is not None
                         else None
                     ),
-                    "recent_log_bias_correction": round(self._log_correction(), 4),
-                    "scored_by_horizon": [
-                        {
-                            "horizon": horizon,
-                            "count": scored_by_horizon.get(horizon, 0),
-                        }
-                        for horizon in range(1, FORECAST_HORIZONS + 1)
-                    ],
+                    "recent_log_bias_correction": round(
+                        self._log_correction(
+                            model_id=(
+                                self.forecaster.model_id
+                                if self.forecaster is not None
+                                else "median_online"
+                            )
+                        ),
+                        4,
+                    ),
                 },
                 "method": (
-                    "Four consecutive round-ahead estimates use the median of up to 14 "
-                    "verified results and a separate online log-error correction per horizon. "
-                    "Historical 80% error ranges appear after at least "
-                    f"{MIN_INTERVAL_SCORES} scored forecasts at that horizon."
+                    "One next-round estimate uses the selected logger-workbook model and "
+                    "a correction learned from verified mistakes. "
+                    if self.forecaster is not None
+                    else "One next-round estimate uses the recent verified-result median "
+                    "and a correction learned from verified mistakes; logger-workbook "
+                    "models are not loaded."
                 ),
-                "historical_models": (
-                    "CNN-BiLSTM and XGBoost are not used: their latest chronological "
-                    "evaluations failed the quality/freshness gate."
-                ),
+                "historical_models": self.forecaster.report
+                if self.forecaster is not None
+                else None,
                 "recent_predictions": [serialize_prediction(row) for row in recent],
             }
 
@@ -919,21 +1015,22 @@ th,td{text-align:left;padding:9px 7px;border-bottom:1px solid #26344d}th{color:#
 <p class="warning">Experimental estimates only. Crash outcomes may be random; these are not guaranteed and are not betting advice.</p>
 <section class="card"><div class="muted" id="status">Connecting to OCR log…</div>
 <div id="countdown-status" class="muted"></div>
-<h2>Next four round estimates</h2>
+<h2>Next round estimate</h2>
 <p id="guess-note" class="muted"></p><div class="table-wrap"><table><thead><tr>
-<th>Round ahead</th><th>Estimate</th><th>Historical 80% error range</th><th>Scored errors</th><th>Status</th>
+<th>Estimate</th><th>Historical 80% error range</th><th>Scored examples</th><th>Status</th>
 </tr></thead><tbody id="forecasts"></tbody></table></div>
 <p id="storage" class="muted"></p></section>
 <section class="card"><button id="sync-button" onclick="generateGuess()">Sync latest OCR results</button>
-<span class="muted">Sync checks for new rounds. It will not replace an active four-round forecast batch.</span></section>
+<span class="muted">Sync checks for new rounds without replacing an active next-round estimate.</span></section>
 <section class="card"><h2>Feedback and learning</h2>
 <div class="row"><div class="metric"><div class="muted">Scored forecasts</div><strong id="scored">0</strong></div>
 <div class="metric"><div class="muted">Mean absolute error</div><strong id="mae">—</strong></div>
+<div class="metric"><div class="muted">Mean percentage error</div><strong id="mape">—</strong></div>
 <div class="metric"><div class="muted">Mean log error</div><strong id="log-mae">—</strong></div>
-<div class="metric"><div class="muted">Round-ahead score counts</div><strong id="horizon-counts">—</strong></div></div>
+<div class="metric"><div class="muted">Test guesses within ±20%</div><strong id="test-accuracy">—</strong></div></div>
 <p id="method" class="muted"></p><p id="models" class="muted"></p></section>
 <section class="card"><h2>Recent guesses</h2><table><thead><tr>
-<th>Time</th><th>Horizon</th><th>Guess</th><th>Historical 80% error range</th><th>OCR result</th><th>Absolute error</th><th>Status</th><th>Verify OCR</th>
+<th>Time</th><th>Guess</th><th>Historical 80% error range</th><th>OCR result</th><th>Absolute error</th><th>Error ratio</th><th>Status</th><th>Verify OCR</th>
 </tr></thead><tbody id="history"></tbody></table></section>
 <p class="muted" id="ocr-count"></p>
 </main><script>
@@ -943,25 +1040,28 @@ async function refresh(){try{
  const response=await fetch('/api/state',{cache:'no-store'});const d=await response.json();
  text('status',d.status==='ready'?'Guess ready for the next round':d.status==='waiting_for_ocr'?'Waiting for the OCR logger to write rounds_wal.csv':d.predictions_awaiting_review?`${d.predictions_awaiting_review} OCR result(s) need verification`:'Collecting at least five clean OCR rounds');
  text('countdown-status',d.countdown.message+(d.countdown.last_sync_at?` Last countdown sync: ${d.countdown.last_sync_at}.`:'' )+(d.countdown.error?' Check the terminal for the OCR error.':''));
- text('guess-note',d.forecasts.length?`${d.method} Forecasts are issued together from ${d.forecasts[0].source_count} clean results. The 80% ranges are empirical error ranges, not guarantees.`:'Four estimates appear after at least five high-confidence OCR results.');
- text('storage',`Feedback and every scored error are saved locally in ${d.database_path}`);
+ text('guess-note',d.forecasts.length?`${d.method} Based on ${d.forecasts[0].source_count} clean results. The 80% range describes past errors, not a guarantee.`:'One estimate appears after at least five high-confidence OCR results.');
+ text('storage',`Feedback and every scored error are saved locally in ${d.database_path}${d.training_report_path?`; training/test report: ${d.training_report_path}`:''}`);
  const forecastBody=document.getElementById('forecasts');forecastBody.replaceChildren();
  for(const item of d.forecasts){const row=document.createElement('tr');
-  cell(row,`Round +${item.horizon}`);cell(row,`${item.estimate.toFixed(2)}x`);
+  cell(row,`${item.estimate.toFixed(2)}x`);
   cell(row,item.interval_low===null?`Not enough history (${item.interval_sample_count}/${d.interval_min_scores})`:`${item.interval_low.toFixed(2)}x–${item.interval_high.toFixed(2)}x`);
   cell(row,`${item.interval_sample_count}`);cell(row,item.status);forecastBody.appendChild(row)}
  text('scored',d.feedback.scored_predictions);
  text('mae',d.feedback.mean_absolute_error===null?'—':`${d.feedback.mean_absolute_error.toFixed(2)}x`);
+ text('mape',d.feedback.mean_absolute_percentage_error===null?'—':`${d.feedback.mean_absolute_percentage_error.toFixed(1)}%`);
  text('log-mae',d.feedback.mean_absolute_log_error===null?'—':d.feedback.mean_absolute_log_error.toFixed(4));
- text('horizon-counts',d.feedback.scored_by_horizon.map(x=>`+${x.horizon}: ${x.count}`).join(' · '));
- text('method',d.method);text('models',d.historical_models);
+ text('test-accuracy',d.historical_models===null?'Not evaluated':`${d.historical_models.test_within_20pct_pct.toFixed(1)}% (${d.historical_models.test_sample_count} test rounds)`);
+ text('method',d.method);
+ text('models',d.historical_models===null?'No Excel-trained model loaded.':`Selected ${d.historical_models.selected_model}; held-out MAPE ${d.historical_models.test_error_ratio_pct.toFixed(1)}%. ${d.historical_models.selection_reason}`);
  text('ocr-count',`OCR rows: ${d.ocr_rows_seen}; clean: ${d.clean_round_count}; rejected: ${d.rejected_ocr_rows}.`);
  const body=document.getElementById('history');body.replaceChildren();
  for(const item of d.recent_predictions){const row=document.createElement('tr');
-  cell(row,item.created_at);cell(row,`+${item.horizon}`);cell(row,`${item.estimate.toFixed(2)}x`);
+  cell(row,item.created_at);cell(row,`${item.estimate.toFixed(2)}x`);
   cell(row,item.interval_low===null?'—':`${item.interval_low.toFixed(2)}x–${item.interval_high.toFixed(2)}x`);
   cell(row,item.actual===null?(item.observed_actual===null?'—':`${item.observed_actual.toFixed(2)}x (OCR)`):`${item.actual.toFixed(2)}x`);
   cell(row,item.absolute_error===null?'—':`${item.absolute_error.toFixed(2)}x`);
+  cell(row,item.absolute_percentage_error===null?'—':`${item.absolute_percentage_error.toFixed(1)}%`);
   cell(row,item.status);
   const action=document.createElement('td');
   if((item.status==='needs_confirmation'||item.status==='unverified')&&item.ocr_timestamp){
@@ -1168,7 +1268,36 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         raise SystemExit("--poll-interval must be positive")
 
-    lab = PredictionLab(args.data_dir)
+    dataset_paths = (
+        args.data_dir / "xgboost_dataset.xlsx",
+        args.data_dir / "cnn_bilstm_dataset.xlsx",
+        args.data_dir / "crash_logger.xlsx",
+    )
+    existing_dataset_paths = [path for path in dataset_paths if path.is_file()]
+    forecaster = None
+    if existing_dataset_paths and len(existing_dataset_paths) != len(dataset_paths):
+        missing_paths = [str(path) for path in dataset_paths if not path.is_file()]
+        raise FileNotFoundError(
+            "Prediction Lab requires all logger Excel files when training is enabled; missing: "
+            + ", ".join(missing_paths)
+        )
+    if len(existing_dataset_paths) == len(dataset_paths):
+        from training.ocr_dataset_model import train_or_load_forecaster
+
+        forecaster = train_or_load_forecaster(args.data_dir)
+        print(
+            f"Excel model: {forecaster.selected_model}; "
+            f"held-out MAPE {forecaster.report['test_error_ratio_pct']:.1f}% "
+            f"({forecaster.report['test_sample_count']} test rounds)."
+        )
+    else:
+        print(
+            "Logger Excel datasets are missing; using the local verified-result median "
+            "until all three workbooks are available.",
+            file=sys.stderr,
+        )
+
+    lab = PredictionLab(args.data_dir, forecaster=forecaster)
     lab.poll_once()
     region_path = args.data_dir / "prediction_lab" / "countdown_roi.json"
     countdown_watcher = CountdownWatcher(lab, region_path) if region_path.is_file() else None

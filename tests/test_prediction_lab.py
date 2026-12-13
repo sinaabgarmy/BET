@@ -55,6 +55,21 @@ def append_round(path: Path, number: int, multiplier: float, confidence: float =
         )
 
 
+class FakeForecaster:
+    selected_model = "xgboost"
+    model_id = "test-dataset-version"
+    report = {
+        "selected_model": "xgboost",
+        "test_error_ratio_pct": 35.0,
+        "test_within_20pct_pct": 50.0,
+        "test_sample_count": 16,
+        "selection_reason": "test model",
+    }
+
+    def predict_next(self, _: Path) -> float:
+        return 2.5
+
+
 class PredictionLabTests(unittest.TestCase):
     def test_numeric_countdown_parser_and_debouncer(self):
         self.assertEqual(parse_countdown_value(" 5 "), 5)
@@ -89,9 +104,7 @@ class PredictionLabTests(unittest.TestCase):
                 self.assertEqual(
                     [item["id"] for item in state["forecasts"]], forecast_ids
                 )
-                self.assertEqual(
-                    [item["horizon"] for item in state["forecasts"]], [1, 2, 3, 4]
-                )
+                self.assertEqual([item["horizon"] for item in state["forecasts"]], [1])
                 self.assertFalse(
                     any(item["status"] == "superseded" for item in state["forecasts"])
                 )
@@ -99,6 +112,33 @@ class PredictionLabTests(unittest.TestCase):
             finally:
                 lab.close()
             self.assertTrue(database_path.is_file())
+
+    def test_workbook_model_drives_one_step_forecast_and_persists_model_identity(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            ocr_path = data_dir / "rounds_wal.csv"
+            for index, value in enumerate((1.2, 1.4, 1.6, 1.8, 2.0), start=1):
+                append_round(ocr_path, index, value)
+
+            lab = PredictionLab(data_dir, forecaster=FakeForecaster())
+            try:
+                lab.poll_once()
+                state = lab.state()
+
+                self.assertEqual(len(state["forecasts"]), 1)
+                self.assertEqual(state["guess"]["multiplier"], 2.5)
+                self.assertEqual(state["forecasts"][0]["model_name"], "xgboost")
+                self.assertEqual(
+                    state["historical_models"]["test_error_ratio_pct"], 35.0
+                )
+                self.assertEqual(
+                    lab._connection.execute(
+                        "SELECT model_id FROM predictions WHERE status = 'pending'"
+                    ).fetchone()["model_id"],
+                    "test-dataset-version",
+                )
+            finally:
+                lab.close()
 
     def test_ocr_reader_rejects_low_confidence_and_cross_validation_mismatch(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -142,7 +182,13 @@ class PredictionLabTests(unittest.TestCase):
                     if item["horizon"] == 1 and item["status"] == "scored"
                 )
                 self.assertEqual(scored["actual"], 3.2)
-                self.assertEqual(len(after["forecasts"]), 4)
+                self.assertAlmostEqual(
+                    scored["absolute_percentage_error"],
+                    round(100 * scored["absolute_error"] / scored["actual"], 2),
+                )
+                self.assertEqual(after["feedback"]["mean_absolute_percentage_error"],
+                                 scored["absolute_percentage_error"])
+                self.assertEqual(len(after["forecasts"]), 1)
             finally:
                 lab.close()
 
@@ -188,7 +234,7 @@ class PredictionLabTests(unittest.TestCase):
             finally:
                 lab.close()
 
-    def test_four_horizons_are_scored_and_learned_independently(self):
+    def test_only_next_round_is_forecast_and_scored(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)
             ocr_path = data_dir / "rounds_wal.csv"
@@ -200,50 +246,58 @@ class PredictionLabTests(unittest.TestCase):
             try:
                 lab.poll_once()
                 initial = lab.state()["forecasts"]
-                self.assertEqual([item["horizon"] for item in initial], [1, 2, 3, 4])
+                self.assertEqual([item["horizon"] for item in initial], [1])
                 self.assertTrue(all(item["status"] == "pending" for item in initial))
                 initial_source = lab._connection.execute(
                     "SELECT MAX(source_round_id) FROM predictions"
                 ).fetchone()[0]
+                source_timestamp = initial[0]["source_latest_timestamp"]
+                lab._connection.execute(
+                    """
+                    INSERT INTO predictions
+                        (created_at, estimate, baseline, log_correction, source_count,
+                         source_latest_timestamp, status, horizon, source_round_id)
+                    VALUES ('2026-12-09', 3.0, 3.0, 0, 5, ?, 'pending', 4, ?)
+                    """,
+                    (source_timestamp, initial_source),
+                )
+                lab._connection.commit()
+            finally:
+                lab.close()
 
-                for index, value in enumerate((2.2, 2.4, 2.6, 2.8), start=6):
-                    append_round(ocr_path, index, value)
-                    lab.poll_once()
+            lab = PredictionLab(data_dir, database_path)
+            try:
+                lab.poll_once()
+                append_round(ocr_path, 6, 2.2)
+                lab.poll_once()
 
                 scored = lab._connection.execute(
                     """
                     SELECT horizon, actual, status FROM predictions
-                    WHERE source_round_id = ? ORDER BY horizon
+                    WHERE source_round_id = ? AND horizon = 1 ORDER BY horizon
                     """,
                     (initial_source,),
                 ).fetchall()
                 self.assertEqual(
                     [(row["horizon"], row["actual"], row["status"]) for row in scored],
-                    [
-                        (1, 2.2, "scored"),
-                        (2, 2.4, "scored"),
-                        (3, 2.6, "scored"),
-                        (4, 2.8, "scored"),
-                    ],
-                )
-                self.assertTrue(
-                    all(
-                        float(lab._metadata(f"log_bias_h{horizon}")) > 0
-                        for horizon in range(2, 5)
-                    )
+                    [(1, 2.2, "scored")],
                 )
                 self.assertEqual(
                     [item["horizon"] for item in lab.state()["forecasts"]],
-                    [1, 2, 3, 4],
+                    [1],
                 )
+                old_forecast = lab._connection.execute(
+                    "SELECT status FROM predictions WHERE horizon = 4"
+                ).fetchone()
+                self.assertEqual(old_forecast["status"], "superseded")
             finally:
                 lab.close()
 
             reopened = PredictionLab(data_dir, database_path)
             try:
                 reopened.poll_once()
-                self.assertEqual(len(reopened.state()["forecasts"]), 4)
-                self.assertEqual(reopened.state()["feedback"]["scored_predictions"], 4)
+                self.assertEqual(len(reopened.state()["forecasts"]), 1)
+                self.assertEqual(reopened.state()["feedback"]["scored_predictions"], 1)
             finally:
                 reopened.close()
 
@@ -262,26 +316,16 @@ class PredictionLabTests(unittest.TestCase):
                     all(item["interval_low"] is None for item in lab.state()["forecasts"])
                 )
 
-                for batch in range(10):
-                    for offset in range(1, 5):
-                        round_number = 5 + batch * 4 + offset
-                        append_round(
-                            ocr_path,
-                            round_number,
-                            2.0 + 0.1 * offset,
-                        )
-                        lab.poll_once()
+                for round_number in range(6, 16):
+                    append_round(ocr_path, round_number, 2.0 + 0.1 * round_number)
+                    lab.poll_once()
 
                 forecasts = lab.state()["forecasts"]
-                self.assertTrue(
-                    all(item["interval_sample_count"] >= 10 for item in forecasts)
-                )
-                self.assertTrue(
-                    all(
-                        item["interval_low"] is not None
-                        and item["interval_high"] >= item["interval_low"]
-                        for item in forecasts
-                    )
+                self.assertEqual(len(forecasts), 1)
+                self.assertGreaterEqual(forecasts[0]["interval_sample_count"], 10)
+                self.assertIsNotNone(forecasts[0]["interval_low"])
+                self.assertGreaterEqual(
+                    forecasts[0]["interval_high"], forecasts[0]["interval_low"]
                 )
             finally:
                 lab.close()
@@ -365,9 +409,13 @@ class PredictionLabTests(unittest.TestCase):
             try:
                 lab.poll_once()
                 state = lab.state()
-                self.assertEqual(len(state["forecasts"]), 4)
+                self.assertEqual(len(state["forecasts"]), 1)
                 self.assertEqual(state["feedback"]["scored_predictions"], 1)
                 self.assertEqual(state["forecasts"][0]["log_correction"], 0.18)
+                migrated = next(
+                    item for item in state["recent_predictions"] if item["id"] == 1
+                )
+                self.assertEqual(migrated["absolute_percentage_error"], 16.67)
                 old_pending = lab._connection.execute(
                     "SELECT status FROM predictions WHERE id = 2"
                 ).fetchone()

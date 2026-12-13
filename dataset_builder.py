@@ -251,6 +251,7 @@ def _rolling_skew(arr: np.ndarray) -> float:
 def build_feature_table(
     rounds: List[Dict[str, Any]],
     ticks: List[Dict[str, Any]],
+    include_latest: bool = False,
 ) -> Tuple[List[str], List[Dict[str, Any]], int]:
     cleaned_rounds, dropped_rounds = _clean_and_deduplicate_rounds(rounds)
     tick_stats = _aggregate_ticks_by_round(ticks)
@@ -294,7 +295,8 @@ def build_feature_table(
 
     rows_out: List[Dict[str, Any]] = []
 
-    for i in range(n - 1):
+    row_count = n if include_latest else n - 1
+    for i in range(row_count):
         r = cleaned_rounds[i]
         m = mults[i]
         lm = log_mults[i]
@@ -430,11 +432,12 @@ def build_feature_table(
         feat["crossval_match"] = 1 if str(r.get("Cross-Val", "")).strip() == "MATCH" else 0
         feat["color_check_ok"] = 1 if str(r.get("Color Check", "")).strip() in ("OK", "BOUNDARY_OK") else 0
 
-        next_m = mults[i + 1]
-        feat["target_next_mult"] = round(next_m, 4)
-        feat["target_next_log_mult"] = round(math.log1p(next_m), 6)
-        feat["target_next_above_2x"] = 1 if next_m >= 2.0 else 0
-        feat["target_next_color_class"] = _color_tier(next_m)
+        if i + 1 < n:
+            next_m = mults[i + 1]
+            feat["target_next_mult"] = round(next_m, 4)
+            feat["target_next_log_mult"] = round(math.log1p(next_m), 6)
+            feat["target_next_above_2x"] = 1 if next_m >= 2.0 else 0
+            feat["target_next_color_class"] = _color_tier(next_m)
 
         rows_out.append(feat)
 
@@ -455,6 +458,16 @@ def build_feature_table(
         if not k.startswith("target_") and k not in ("round_index", "round_number", "split")
     ]
     return feature_cols, rows_out, dropped_rounds
+
+
+def load_latest_feature_row(excel_path: Path | str) -> Dict[str, Any]:
+    """Build the unlabeled feature row for the latest observed logger round."""
+    rounds, ticks = _load_workbook_rows(Path(excel_path))
+    feature_names, rows, _ = build_feature_table(rounds, ticks, include_latest=True)
+    if not rows:
+        raise ValueError(f"{excel_path} does not contain enough clean rounds for inference")
+    latest = rows[-1]
+    return {name: latest[name] for name in feature_names}
 
 
 def _compute_class_weights(labels: Sequence[int], num_classes: int) -> Dict[int, float]:
